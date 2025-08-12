@@ -73,6 +73,13 @@ public class UserData extends AbstractUserAdapterFederatedStorage implements Use
         this.salt = salt;
     }
 
+    /**
+     * 验证密码是否正确
+     * bcrypt 密码验证时如果 salt 为空则使用 BCrypt 验证，否则使用 MD5 验证。
+     *
+     * @param password 待验证的密码
+     * @return 如果密码正确返回 true，否则返回 false
+     */
     public boolean validatePassword(String password) {
         // 如果salt为空则使用bcrypt验证
         if (this.salt.isEmpty()) {
