@@ -41,7 +41,7 @@ public class UCenterFederationProviderFactory implements UserStorageProviderFact
                 .property().name("jdbc-url")
                 .label("JDBC URL")
                 .helpText("JDBC URL of UCenter database")
-                .defaultValue("UCenter")
+                .defaultValue("jdbc:mysql://localhost:3306/ucenter?useSSL=false&serverTimezone=GMT%2B8&characterEncoding=UTF-8&autoReconnect=true")
                 .type(ProviderConfigProperty.STRING_TYPE)
                 .add()
                 .property().name("db-user")
