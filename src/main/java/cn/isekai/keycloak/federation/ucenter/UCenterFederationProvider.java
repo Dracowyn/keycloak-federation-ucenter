@@ -10,6 +10,7 @@ import org.keycloak.credential.CredentialModel;
 import org.keycloak.credential.hash.PasswordHashProvider;
 import org.keycloak.models.*;
 import org.keycloak.models.credential.PasswordCredentialModel;
+import org.keycloak.storage.StorageId;
 import org.keycloak.storage.UserStorageProvider;
 import org.keycloak.storage.user.UserLookupProvider;
 
@@ -27,7 +28,7 @@ public class UCenterFederationProvider implements UserStorageProvider,
     protected UCenterConfig config;
     protected UCenterFederationProviderFactory factory;
 
-    protected Connection dbConnection;
+    protected DbConnectionManager connectionManager;
 
     public UCenterFederationProvider(KeycloakSession session, ComponentModel model,
                                      UCenterFederationProviderFactory factory) {
@@ -36,17 +37,11 @@ public class UCenterFederationProvider implements UserStorageProvider,
         this.config = new UCenterConfig(model);
         this.factory = factory;
 
-        this.dbConnection = getConnection();
+        this.connectionManager = DbConnectionManager.getInstance(config);
     }
 
     private Connection getConnection() {
-        try {
-            Class.forName("com.mysql.cj.jdbc.Driver");
-            return DriverManager.getConnection(config.getJdbcUrl(), config.getDbUser(), config.getDbPass());
-        } catch (Exception e) {
-            logger.error("Can not connect to UCenter database", e);
-        }
-        return null;
+        return connectionManager.getConnection();
     }
 
     public UserData getUser(String findBy, String condition, RealmModel realm) {
@@ -69,12 +64,19 @@ public class UCenterFederationProvider implements UserStorageProvider,
     public UserData getUser(String findBy, Object condition, Class<?> conditionType, RealmModel realm) {
         // 初始化返回值
         UserData userData = null;
+        Connection conn = null;
 
         try {
-            // 获取表名
+            // 获取连接和表名
+            conn = getConnection();
+            if (conn == null) {
+                logger.error("Failed to get database connection - connection is null");
+                return null;
+            }
+
             String table = config.getTable("members");
 
-            try (var stmt = dbConnection.prepareStatement("SELECT * FROM `" + table + "` WHERE `" + findBy + "`=?")) {
+            try (var stmt = conn.prepareStatement("SELECT * FROM `" + table + "` WHERE `" + findBy + "`=?")) {
                 // 根据条件类型设置查询参数
                 if (conditionType.equals(String.class)) {
                     stmt.setString(1, (String) condition);
@@ -97,6 +99,10 @@ public class UCenterFederationProvider implements UserStorageProvider,
             }
         } catch (Exception e) {
             logger.error("Find UCenter User Error", e);
+        } finally {
+            if (conn != null) {
+                connectionManager.releaseConnection(conn);
+            }
         }
 
         return userData;
@@ -124,6 +130,19 @@ public class UCenterFederationProvider implements UserStorageProvider,
 
     @Override
     public UserModel getUserById(RealmModel realm, String id) {
+        StorageId storageId = new StorageId(id);
+        if (storageId.getProviderId().equals(model.getId())) {
+            String externalId = storageId.getExternalId();
+            try {
+                int uid = Integer.parseInt(externalId);
+                UserData userData = this.getUser("uid", uid, realm);
+                if (userData != null) {
+                    return userData.getLocalUser(realm);
+                }
+            } catch (NumberFormatException e) {
+                logger.warn("Invalid uid format: " + externalId);
+            }
+        }
         return null;
     }
 
@@ -216,18 +235,25 @@ public class UCenterFederationProvider implements UserStorageProvider,
             }
 
             boolean result = false;
-            try (var stmt = dbConnection.prepareStatement(
-                    "UPDATE `" + config.getTable("members") + "` SET `password`=?, `salt`=? WHERE `uid`=?")) {
-                logger.info("Update user password at UCenter: " + user.getUsername());
+            Connection conn = null;
+            try {
+                conn = getConnection();
+                try (var stmt = conn.prepareStatement(
+                        "UPDATE `" + config.getTable("members") + "` SET `password`=?, `salt`=? WHERE `uid`=?")) {
+                    logger.info("Update user password at UCenter: " + user.getUsername());
 
-                stmt.setString(1, passwordHash);
-                stmt.setString(2, salt);
-                stmt.setInt(3, Integer.parseInt(uidStr));
+                    stmt.setString(1, passwordHash);
+                    stmt.setString(2, salt);
+                    stmt.setInt(3, Integer.parseInt(uidStr));
 
-                result = stmt.execute();
-
+                    result = stmt.executeUpdate() > 0;
+                }
             } catch (Exception e) {
                 logger.error("Failed to update user password at UCenter", e);
+            } finally {
+                if (conn != null) {
+                    connectionManager.releaseConnection(conn);
+                }
             }
             return result;
         }
@@ -270,10 +296,6 @@ public class UCenterFederationProvider implements UserStorageProvider,
 
     @Override
     public void close() {
-        try {
-            dbConnection.close();
-        } catch (SQLException ignored) {
 
-        }
     }
 }
