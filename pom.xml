@@ -13,9 +13,9 @@
         <maven.compiler.target>17</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 
-        <version.keycloak>23.0.4</version.keycloak>
-        <quarkus.agroal.version>3.2.9.Final</quarkus.agroal.version>
-        <jboss.logging.version>3.5.1.Final</jboss.logging.version>
+        <version.keycloak>26.5.2</version.keycloak>
+        <quarkus.agroal.version>3.31.0</quarkus.agroal.version>
+        <jboss.logging.version>3.6.1.Final</jboss.logging.version>
     </properties>
 
     <dependencies>
@@ -64,7 +64,7 @@
         <dependency>
             <groupId>org.json</groupId>
             <artifactId>json</artifactId>
-            <version>20231013</version>
+            <version>20251224</version>
         </dependency>
     </dependencies>
 
