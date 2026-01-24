@@ -224,7 +224,7 @@ public class BCrypt {
                 break;
             }
             o = (byte) (c1 << 2);
-            o |= (c2 & 0x30) >> 4;
+            o |= (byte) ((c2 & 0x30) >> 4);
             rs.append((char) o);
             if (++olen >= maxolen || off >= slen) {
                 break;
@@ -234,7 +234,7 @@ public class BCrypt {
                 break;
             }
             o = (byte) ((c2 & 0x0f) << 4);
-            o |= (c3 & 0x3c) >> 2;
+            o |= (byte) ((c3 & 0x3c) >> 2);
             rs.append((char) o);
             if (++olen >= maxolen || off >= slen) {
                 break;
@@ -340,7 +340,7 @@ public class BCrypt {
     }
 
     /**
-     * Perform the "enhanced key schedule" step described by Provos and Mazieres in "A Future-Adaptable Password Scheme" http://www.openbsd.org/papers/bcrypt-paper.ps
+     * Perform the "enhanced key schedule" step described by Provos and Mazieres in "A Future-Adaptable Password Scheme" <a href="http://www.openbsd.org/papers/bcrypt-paper.ps">...</a>
      *
      * @param data salt information
      * @param key  password information
@@ -560,7 +560,7 @@ public class BCrypt {
         }
         byte ret = 0;
         for (int i = 0; i < tryBytes.length; i++) {
-            ret |= hashedBytes[i] ^ tryBytes[i];
+            ret |= (byte) (hashedBytes[i] ^ tryBytes[i]);
         }
         return ret == 0;
     }
