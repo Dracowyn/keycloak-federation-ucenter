@@ -11,7 +11,7 @@ import org.keycloak.storage.StorageId;
 import org.keycloak.storage.UserStoragePrivateUtil;
 import org.keycloak.storage.adapter.AbstractUserAdapterFederatedStorage;
 
-public class UserData extends AbstractUserAdapterFederatedStorage implements UserModel {
+public class UserData extends AbstractUserAdapterFederatedStorage {
     private static final Logger logger = Logger.getLogger(UCenterFederationProvider.class);
     private final ComponentModel model;
 
@@ -26,6 +26,8 @@ public class UserData extends AbstractUserAdapterFederatedStorage implements Use
 
     protected String userId, email, userName, passwordHash, salt;
     protected Long createdTime;
+    protected String phoneNumber;
+    protected boolean phoneNumberVerified;
 
     public String getUserId() {
         return userId;
@@ -114,6 +116,22 @@ public class UserData extends AbstractUserAdapterFederatedStorage implements Use
     public void setEmail(String email) {
         this.email = email;
     }
+    
+    public String getPhoneNumber() {
+        return phoneNumber;
+    }
+    
+    public void setPhoneNumber(String phoneNumber) {
+        this.phoneNumber = phoneNumber;
+    }
+    
+    public boolean isPhoneNumberVerified() {
+        return phoneNumberVerified;
+    }
+    
+    public void setPhoneNumberVerified(boolean phoneNumberVerified) {
+        this.phoneNumberVerified = phoneNumberVerified;
+    }
 
     /**
      * 获取本地用户，如果不存在则自动创建
@@ -134,6 +152,14 @@ public class UserData extends AbstractUserAdapterFederatedStorage implements Use
             localUser.setEnabled(true);
             localUser.setEmailVerified(true);
             localUser.setSingleAttribute("ucenter-uid", this.getUserId());
+            
+            // 设置手机号属性
+            if (this.phoneNumber != null && !this.phoneNumber.isEmpty()) {
+                localUser.setSingleAttribute("phoneNumber", this.phoneNumber);
+                localUser.setSingleAttribute("phoneNumberVerified", 
+                    this.phoneNumberVerified ? "true" : "false");
+            }
+            
             return localUser;
         }
         return localUser;

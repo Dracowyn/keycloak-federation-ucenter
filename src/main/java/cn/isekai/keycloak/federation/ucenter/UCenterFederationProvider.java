@@ -29,6 +29,9 @@ public class UCenterFederationProvider implements UserStorageProvider,
     protected UCenterFederationProviderFactory factory;
 
     protected DbConnectionManager connectionManager;
+    
+    // 缓存的版本检测结果
+    private final boolean isUCenter170;
 
     public UCenterFederationProvider(KeycloakSession session, ComponentModel model,
                                      UCenterFederationProviderFactory factory) {
@@ -38,6 +41,11 @@ public class UCenterFederationProvider implements UserStorageProvider,
         this.factory = factory;
 
         this.connectionManager = DbConnectionManager.getInstance(config);
+        
+        // 在构造时执行版本检测（首次会执行，后续使用缓存）
+        this.isUCenter170 = config.getUcenter170(connectionManager);
+        
+        logger.debug("UCenterFederationProvider initialized, version 1.7.0+: " + isUCenter170);
     }
 
     private Connection getConnection() {
@@ -94,6 +102,53 @@ public class UCenterFederationProvider implements UserStorageProvider,
                         userData.setUsername(rs.getString("username"));
                         userData.setPasswordHash(rs.getString("password"), rs.getString("salt"));
                         userData.setCreatedTimestamp(rs.getLong("regdate") * 1000);
+                        
+                        // 处理手机号（仅在启用手机号同步且为 UCenter 1.7.0+ 时）
+                        if (config.getPhoneNumberEnabled() && isUCenter170) {
+                            try {
+                                String secmobicc = rs.getString("secmobicc");
+                                String secmobile = rs.getString("secmobile");
+                                
+                                // 验证字段非空且 trim 后非空
+                                if (secmobicc != null && !secmobicc.trim().isEmpty() &&
+                                    secmobile != null && !secmobile.trim().isEmpty()) {
+                                    
+                                    // 清理区号：去除前导 + 符号
+                                    String cleanedCountryCode = secmobicc.trim();
+                                    if (cleanedCountryCode.startsWith("+")) {
+                                        cleanedCountryCode = cleanedCountryCode.substring(1);
+                                    }
+                                    
+                                    // 验证区号为1-4位纯数字
+                                    if (cleanedCountryCode.matches("^\\d{1,4}$")) {
+                                        // 清理手机号：只保留数字
+                                        String cleanedMobile = secmobile.replaceAll("[^0-9]", "");
+                                        
+                                        if (!cleanedMobile.isEmpty()) {
+                                            // 拼接手机号：+区号 号码
+                                            String fullPhoneNumber = "+" + cleanedCountryCode + " " + cleanedMobile;
+                                            userData.setPhoneNumber(fullPhoneNumber);
+                                            userData.setPhoneNumberVerified(config.getPhoneNumberVerified());
+                                            
+                                            logger.info("Phone number synced for user " + userData.getUsername() + 
+                                                ": " + fullPhoneNumber);
+                                        } else {
+                                            logger.warn("Skipping phone number for user " + userData.getUsername() + 
+                                                ": mobile number contains no digits after cleaning");
+                                        }
+                                    } else {
+                                        logger.warn("Skipping phone number for user " + userData.getUsername() + 
+                                            ": invalid country code (must be 1-4 digits): " + secmobicc);
+                                    }
+                                } else {
+                                    logger.debug("Skipping phone number for user " + userData.getUsername() + 
+                                        ": secmobicc or secmobile is empty");
+                                }
+                            } catch (SQLException e) {
+                                logger.info("Phone number fields not available (secmobicc/secmobile), " +
+                                    "skipping phone number sync for user " + userData.getUsername());
+                            }
+                        }
                     }
                 }
             }
@@ -149,6 +204,7 @@ public class UCenterFederationProvider implements UserStorageProvider,
     /**
      * 验证密码方法，当启用完全同步模式时，如果本地存储的密码和UCenter用户的密码不匹配，更新本地存储的密码
      * 当禁用完全同步模式时，只有当没有本地账户时才使用UCenter用户验证
+     * 注意：密码验证使用 UserData 中的 validatePassword 方法，该方法会根据 salt 是否为空自动选择算法
      *
      * @param realm  RealmModel
      * @param user   UserModel
@@ -226,7 +282,7 @@ public class UCenterFederationProvider implements UserStorageProvider,
             // 如果是UCenter 1.7.0 及以上版本，使用bcrypt算法
             String passwordHash;
             String salt;
-            if (this.config.getUcenter170()) {
+            if (this.isUCenter170) {
                 passwordHash = UCenterUtils.bcrypt(input.getChallengeResponse());
                 salt = "";
             } else {

@@ -3,7 +3,9 @@ package cn.isekai.keycloak.federation.ucenter;
 import org.jboss.logging.Logger;
 
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -21,6 +23,10 @@ public class DbConnectionManager {
     private final String username;
     private final String password;
     private final int maxPoolSize;
+    
+    // UCenter版本检测缓存（null=未检测，true=1.7.0+，false=旧版本）
+    private volatile Boolean isUCenter170 = null;
+    private final Object versionCheckLock = new Object();
 
     private DbConnectionManager(String jdbcUrl, String username, String password, int maxPoolSize) {
         this.jdbcUrl = jdbcUrl;
@@ -122,6 +128,76 @@ public class DbConnectionManager {
             } catch (SQLException e) {
                 logger.error("Error closing connection during shutdown", e);
             }
+        }
+    }
+    
+    /**
+     * 检测是否为 UCenter 1.7.0+ 版本（通过检测 secmobicc 字段是否存在）
+     * 结果会被缓存，只在首次调用时执行数据库查询
+     * 
+     * @param tablePrefix 表前缀
+     * @return true 如果是 1.7.0+，false 否则
+     */
+    public boolean detectUCenter170(String tablePrefix) {
+        // 双重检查锁模式
+        if (isUCenter170 == null) {
+            synchronized (versionCheckLock) {
+                if (isUCenter170 == null) {
+                    isUCenter170 = performVersionDetection(tablePrefix);
+                    logger.info("UCenter version detected: " + 
+                        (isUCenter170 ? "1.7.0+" : "< 1.7.0"));
+                }
+            }
+        }
+        return isUCenter170;
+    }
+    
+    /**
+     * 执行实际的版本检测逻辑
+     */
+    private boolean performVersionDetection(String tablePrefix) {
+        Connection conn = null;
+        try {
+            conn = getConnection();
+            if (conn == null) {
+                logger.warn("Cannot detect UCenter version: connection is null, using safe mode (< 1.7.0)");
+                return false; // 安全降级
+            }
+            
+            String tableName = tablePrefix + "members";
+            
+            // 使用 DatabaseMetaData 检测 secmobicc 列是否存在
+            DatabaseMetaData metaData = conn.getMetaData();
+            try (ResultSet columns = metaData.getColumns(null, null, tableName, "secmobicc")) {
+                if (columns.next()) {
+                    // 找到 secmobicc 列，说明是 1.7.0+
+                    return true;
+                }
+            }
+            
+            return false; // 没有找到 secmobicc 列
+            
+        } catch (SQLException e) {
+            logger.error("Error detecting UCenter version: " + e.getMessage(), e);
+            logger.warn("Falling back to UCenter < 1.7.0 mode");
+            return false; // 出错时降级到旧版本模式
+        } catch (Exception e) {
+            logger.error("Unexpected error during version detection", e);
+            return false;
+        } finally {
+            if (conn != null) {
+                releaseConnection(conn);
+            }
+        }
+    }
+    
+    /**
+     * 手动重置版本检测缓存（用于测试或配置更改）
+     */
+    public void resetVersionCache() {
+        synchronized (versionCheckLock) {
+            isUCenter170 = null;
+            logger.info("UCenter version cache reset");
         }
     }
 }

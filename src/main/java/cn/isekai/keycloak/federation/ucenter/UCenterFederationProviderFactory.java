@@ -73,6 +73,18 @@ public class UCenterFederationProviderFactory implements UserStorageProviderFact
                 .defaultValue(false)
                 .type(ProviderConfigProperty.BOOLEAN_TYPE)
                 .add()
+                .property().name("phone-number-enabled")
+                .label("启用手机号同步")
+                .helpText("从 UCenter 1.7.0+ 的 secmobicc/secmobile 字段读取手机号并同步到 phoneNumber 属性")
+                .defaultValue(false)
+                .type(ProviderConfigProperty.BOOLEAN_TYPE)
+                .add()
+                .property().name("phone-number-verified")
+                .label("标记手机号已验证")
+                .helpText("将同步的手机号标记为已验证状态（设置 phoneNumberVerified 属性为 true）")
+                .defaultValue(false)
+                .type(ProviderConfigProperty.BOOLEAN_TYPE)
+                .add()
                 .build();
     }
 
