@@ -22,7 +22,6 @@ public class DbConnectionManager {
     private final String jdbcUrl;
     private final String username;
     private final String password;
-    private final int maxPoolSize;
     
     // UCenter版本检测缓存（null=未检测，true=1.7.0+，false=旧版本）
     private volatile Boolean isUCenter170 = null;
@@ -32,7 +31,6 @@ public class DbConnectionManager {
         this.jdbcUrl = jdbcUrl;
         this.username = username;
         this.password = password;
-        this.maxPoolSize = maxPoolSize;
         this.availableConnections = new LinkedBlockingQueue<>(maxPoolSize);
 
         try {
@@ -62,19 +60,38 @@ public class DbConnectionManager {
     public Connection getConnection() {
         Connection connection = availableConnections.poll();
 
-        try {
-            if (connection == null || connection.isClosed()) {
+        // 校验从池中取出的连接是否仍然可用（能检测到被MySQL wait_timeout服务端关闭的失效连接），
+        // 不可用则关闭并丢弃，避免拿到已失效的连接
+        if (connection != null && !isUsable(connection)) {
+            closeQuietly(connection);
+            connection = null;
+        }
+
+        if (connection == null) {
+            try {
                 connection = createNewConnection();
+            } catch (Exception e) {
+                logger.error("Error creating new connection", e);
+                return null;
             }
-        } catch (SQLException e) {
-            logger.error("Error checking connection state", e);
-            connection = createNewConnection();
-        } catch (Exception e) {
-            logger.error("Error creating new connection", e);
-            return null;
         }
 
         return connection;
+    }
+
+    /**
+     * 校验连接是否可用（未关闭且通过有效性检查）
+     *
+     * @param connection 待校验的连接
+     * @return 可用返回true，否则返回false
+     */
+    private boolean isUsable(Connection connection) {
+        try {
+            return !connection.isClosed() && connection.isValid(1);
+        } catch (SQLException e) {
+            logger.error("Error checking connection state", e);
+            return false;
+        }
     }
 
     /**
@@ -83,23 +100,36 @@ public class DbConnectionManager {
      * @param connection 要释放的连接
      */
     public void releaseConnection(Connection connection) {
-        if (connection != null) {
-            try {
-                if (!connection.isClosed()) {
-                    if (availableConnections.size() < maxPoolSize) {
-                        availableConnections.offer(connection);
-                    } else {
-                        connection.close();
-                    }
-                }
-            } catch (SQLException e) {
-                logger.error("Error releasing connection to pool", e);
-                try {
-                    connection.close();
-                } catch (SQLException ex) {
-                    logger.error("Error closing connection", ex);
-                }
+        if (connection == null) {
+            return;
+        }
+        try {
+            if (connection.isClosed()) {
+                return;
             }
+            // 队列容量即为maxPoolSize，offer失败说明池已满，直接关闭连接避免泄漏
+            if (!availableConnections.offer(connection)) {
+                connection.close();
+            }
+        } catch (SQLException e) {
+            logger.error("Error releasing connection to pool", e);
+            closeQuietly(connection);
+        }
+    }
+
+    /**
+     * 静默关闭连接，忽略关闭过程中抛出的异常
+     *
+     * @param connection 待关闭的连接
+     */
+    private void closeQuietly(Connection connection) {
+        if (connection == null) {
+            return;
+        }
+        try {
+            connection.close();
+        } catch (SQLException e) {
+            logger.error("Error closing connection", e);
         }
     }
 

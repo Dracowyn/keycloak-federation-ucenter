@@ -83,8 +83,8 @@ public class UserData extends AbstractUserAdapterFederatedStorage {
      * @return 如果密码正确返回 true，否则返回 false
      */
     public boolean validatePassword(String password) {
-        // 如果salt为空则使用bcrypt验证
-        if (this.salt.isEmpty()) {
+        // 如果salt为空（含null）则使用bcrypt验证
+        if (this.salt == null || this.salt.isEmpty()) {
             return UCenterUtils.validatePassword(password, this.passwordHash);
         } else {
             return UCenterUtils.validatePassword(password, this.passwordHash, this.salt);
