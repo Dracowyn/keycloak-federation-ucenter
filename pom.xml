@@ -9,12 +9,10 @@
     <version>1.7.0</version>
 
     <properties>
-        <maven.compiler.source>17</maven.compiler.source>
-        <maven.compiler.target>17</maven.compiler.target>
+        <maven.compiler.release>17</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 
         <version.keycloak>26.5.2</version.keycloak>
-        <quarkus.agroal.version>3.31.0</quarkus.agroal.version>
         <jboss.logging.version>3.6.1.Final</jboss.logging.version>
     </properties>
 
@@ -24,12 +22,6 @@
             <artifactId>jboss-logging</artifactId>
             <scope>provided</scope>
             <version>${jboss.logging.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>io.quarkus</groupId>
-            <artifactId>quarkus-agroal</artifactId>
-            <scope>provided</scope>
-            <version>${quarkus.agroal.version}</version>
         </dependency>
         <dependency>
             <groupId>org.keycloak</groupId>
@@ -60,11 +52,6 @@
             <artifactId>keycloak-model-jpa</artifactId>
             <scope>provided</scope>
             <version>${version.keycloak}</version>
-        </dependency>
-        <dependency>
-            <groupId>org.json</groupId>
-            <artifactId>json</artifactId>
-            <version>20251224</version>
         </dependency>
     </dependencies>
 
