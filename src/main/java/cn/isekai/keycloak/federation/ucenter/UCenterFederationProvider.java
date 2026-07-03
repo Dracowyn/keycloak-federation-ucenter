@@ -11,14 +11,18 @@ import org.keycloak.credential.hash.PasswordHashProvider;
 import org.keycloak.models.*;
 import org.keycloak.models.credential.PasswordCredentialModel;
 import org.keycloak.storage.StorageId;
+import org.keycloak.storage.UserStoragePrivateUtil;
 import org.keycloak.storage.UserStorageProvider;
 import org.keycloak.storage.user.UserLookupProvider;
+import org.keycloak.storage.user.UserQueryProvider;
 
 import java.sql.*;
+import java.util.Map;
 import java.util.stream.Stream;
 
 public class UCenterFederationProvider implements UserStorageProvider,
         UserLookupProvider,
+        UserQueryProvider,
         CredentialInputValidator,
         CredentialInputUpdater {
     private static final Logger logger = Logger.getLogger(UCenterFederationProvider.class);
@@ -95,60 +99,8 @@ public class UCenterFederationProvider implements UserStorageProvider,
                 // 执行查询并处理结果集
                 try (ResultSet rs = stmt.executeQuery()) {
                     if (rs.next()) {
-                        // 找到用户
-                        userData = new UserData(this.session, realm, this.model);
-                        userData.setUserId(rs.getString("uid"));
-                        userData.setEmail(rs.getString("email"));
-                        userData.setUsername(rs.getString("username"));
-                        userData.setPasswordHash(rs.getString("password"), rs.getString("salt"));
-                        userData.setCreatedTimestamp(rs.getLong("regdate") * 1000);
-                        
-                        // 处理手机号（仅在启用手机号同步且为 UCenter 1.7.0+ 时）
-                        if (config.getPhoneNumberEnabled() && isUCenter170) {
-                            try {
-                                String secmobicc = rs.getString("secmobicc");
-                                String secmobile = rs.getString("secmobile");
-                                
-                                // 验证字段非空且 trim 后非空
-                                if (secmobicc != null && !secmobicc.trim().isEmpty() &&
-                                    secmobile != null && !secmobile.trim().isEmpty()) {
-                                    
-                                    // 清理区号：去除前导 + 符号
-                                    String cleanedCountryCode = secmobicc.trim();
-                                    if (cleanedCountryCode.startsWith("+")) {
-                                        cleanedCountryCode = cleanedCountryCode.substring(1);
-                                    }
-                                    
-                                    // 验证区号为1-4位纯数字
-                                    if (cleanedCountryCode.matches("^\\d{1,4}$")) {
-                                        // 清理手机号：只保留数字
-                                        String cleanedMobile = secmobile.replaceAll("[^0-9]", "");
-                                        
-                                        if (!cleanedMobile.isEmpty()) {
-                                            // 拼接手机号：+区号 号码
-                                            String fullPhoneNumber = "+" + cleanedCountryCode + " " + cleanedMobile;
-                                            userData.setPhoneNumber(fullPhoneNumber);
-                                            userData.setPhoneNumberVerified(config.getPhoneNumberVerified());
-                                            
-                                            logger.info("Phone number synced for user " + userData.getUsername() + 
-                                                ": " + fullPhoneNumber);
-                                        } else {
-                                            logger.warn("Skipping phone number for user " + userData.getUsername() + 
-                                                ": mobile number contains no digits after cleaning");
-                                        }
-                                    } else {
-                                        logger.warn("Skipping phone number for user " + userData.getUsername() + 
-                                            ": invalid country code (must be 1-4 digits): " + secmobicc);
-                                    }
-                                } else {
-                                    logger.debug("Skipping phone number for user " + userData.getUsername() + 
-                                        ": secmobicc or secmobile is empty");
-                                }
-                            } catch (SQLException e) {
-                                logger.info("Phone number fields not available (secmobicc/secmobile), " +
-                                    "skipping phone number sync for user " + userData.getUsername());
-                            }
-                        }
+                        // 找到用户（手机号遵循 phone-number-verified 配置）
+                        userData = mapUserData(rs, realm, false);
                     }
                 }
             }
@@ -161,6 +113,97 @@ public class UCenterFederationProvider implements UserStorageProvider,
         }
 
         return userData;
+    }
+
+    /**
+     * 将 members 表结果集当前行映射为 UserData。
+     *
+     * @param rs                 已定位到目标行的结果集
+     * @param realm              RealmModel
+     * @param forcePhoneVerified true 时强制把同步的手机号标记为已验证（手机号登录路径需要），
+     *                           false 时遵循 phone-number-verified 配置
+     * @return 映射后的 UserData
+     */
+    private UserData mapUserData(ResultSet rs, RealmModel realm, boolean forcePhoneVerified) throws SQLException {
+        UserData userData = new UserData(this.session, realm, this.model);
+        userData.setUserId(rs.getString("uid"));
+        userData.setEmail(rs.getString("email"));
+        userData.setUsername(rs.getString("username"));
+        userData.setPasswordHash(rs.getString("password"), rs.getString("salt"));
+        userData.setCreatedTimestamp(rs.getLong("regdate") * 1000);
+        applyPhoneNumber(userData, rs, forcePhoneVerified);
+        return userData;
+    }
+
+    /**
+     * 从结果集读取 secmobicc/secmobile 并写入手机号（仅在启用手机号同步且为 UCenter 1.7.0+ 时生效）。
+     *
+     * @param forceVerified true 时强制标记手机号已验证；手机号登录路径必须为 true，
+     *                      否则 phone-provider 的 UserUtils 只认 phoneNumberVerified=true 的用户，无法定位；
+     *                      false 时遵循 phone-number-verified 配置
+     */
+    private void applyPhoneNumber(UserData userData, ResultSet rs, boolean forceVerified) {
+        if (!config.getPhoneNumberEnabled() || !isUCenter170) {
+            return;
+        }
+        try {
+            String fullPhoneNumber = PhoneNumberUtils.formatUCenterPhone(
+                    rs.getString("secmobicc"), rs.getString("secmobile"));
+            if (fullPhoneNumber != null) {
+                userData.setPhoneNumber(fullPhoneNumber);
+                userData.setPhoneNumberVerified(forceVerified || config.getPhoneNumberVerified());
+                logger.info("Phone number synced for user " + userData.getUsername() + ": " + fullPhoneNumber);
+            } else {
+                logger.debug("Skipping phone number for user " + userData.getUsername() +
+                        ": secmobicc/secmobile empty or invalid");
+            }
+        } catch (SQLException e) {
+            logger.info("Phone number fields not available (secmobicc/secmobile), " +
+                    "skipping phone number sync for user " + userData.getUsername());
+        }
+    }
+
+    /**
+     * 按手机号反查 UCenter 用户，用于短信登录 / 手机号+密码登录时定位尚未迁移的用户。
+     * 依据 UCenter 1.7.0+ 的 secmobicc/secmobile 字段匹配，命中的手机号强制标记为已验证。
+     *
+     * @param areaCode 区号（不带 +）
+     * @param number   号码（纯数字）
+     * @param realm    RealmModel
+     * @return 匹配到的 UserData，未找到返回 null
+     */
+    private UserData getUserByPhoneNumber(String areaCode, String number, RealmModel realm) {
+        if (!config.getPhoneNumberEnabled() || !isUCenter170) {
+            return null;
+        }
+        Connection conn = null;
+        try {
+            conn = getConnection();
+            if (conn == null) {
+                logger.error("Failed to get database connection - connection is null");
+                return null;
+            }
+            String table = config.getTable("members");
+            // secmobicc 在库中可能带或不带前导 +，两种都匹配；ORDER BY 保证同号重复时结果确定
+            String sql = "SELECT * FROM `" + table + "` WHERE `secmobile`=? AND (`secmobicc`=? OR `secmobicc`=?) ORDER BY `uid` LIMIT 1";
+            try (var stmt = conn.prepareStatement(sql)) {
+                stmt.setString(1, number);
+                stmt.setString(2, areaCode);
+                stmt.setString(3, "+" + areaCode);
+                try (ResultSet rs = stmt.executeQuery()) {
+                    if (rs.next()) {
+                        return mapUserData(rs, realm, true);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            logger.error("Find UCenter User by phone number error", e);
+        } finally {
+            if (conn != null) {
+                connectionManager.releaseConnection(conn);
+            }
+        }
+        return null;
     }
 
     @Override
@@ -199,6 +242,76 @@ public class UCenterFederationProvider implements UserStorageProvider,
             }
         }
         return null;
+    }
+
+    /**
+     * 按用户属性查询用户。phone-provider 的短信登录 / 手机号+密码登录都会以
+     * searchForUserByUserAttributeStream(realm, "phoneNumber", "+区号 号码") 定位用户，
+     * 这里据此把尚未迁移的 UCenter 用户按需即时迁移进来，从而支持"手机号直登"。
+     * 其它属性一律不查询 UCenter，避免无谓的数据库访问。
+     */
+    @Override
+    public Stream<UserModel> searchForUserByUserAttributeStream(RealmModel realm, String attrName, String attrValue) {
+        if (!"phoneNumber".equals(attrName) || attrValue == null || attrValue.trim().isEmpty()) {
+            return Stream.empty();
+        }
+        if (!config.getPhoneNumberEnabled() || !isUCenter170) {
+            return Stream.empty();
+        }
+
+        // 解析 "+区号 号码"
+        String[] parsed = PhoneNumberUtils.parsePhoneAttribute(attrValue);
+        if (parsed == null) {
+            return Stream.empty();
+        }
+
+        UserData userData = getUserByPhoneNumber(parsed[0], parsed[1], realm);
+        if (userData == null || userData.getPhoneNumber() == null) {
+            return Stream.empty();
+        }
+
+        UserModel localUser = UserStoragePrivateUtil.userLocalStorage(session)
+                .getUserByUsername(realm, userData.getUsername());
+        if (localUser == null) {
+            // 未迁移：即时迁移并返回，使 phone-provider 能按手机号完成登录
+            return Stream.of(userData.getLocalUser(realm));
+        }
+
+        // 已迁移用户：确保本地手机号属性处于"可被手机号登录"的状态再返回。
+        // Keycloak 会按用户 ID 对聚合结果去重，故这里可安全返回该本地用户。
+        String localPhone = localUser.getFirstAttribute("phoneNumber");
+        if (localPhone == null) {
+            // 情况1：在启用手机号同步之前迁移的老用户，本地无 phoneNumber 属性 → 回填
+            localUser.setSingleAttribute("phoneNumber", userData.getPhoneNumber());
+            localUser.setSingleAttribute("phoneNumberVerified", "true");
+            return Stream.of(localUser);
+        }
+        if (localPhone.equals(userData.getPhoneNumber())) {
+            // 情况2：手机号与 UCenter 一致，但可能以 phone-number-verified=false 迁移而仍未验证。
+            // phone-provider 的 UserUtils 只认 phoneNumberVerified=true，否则会把该用户过滤掉
+            // 导致手机号登录静默失败 → 在此补标为已验证
+            if (!"true".equals(localUser.getFirstAttribute("phoneNumberVerified"))) {
+                localUser.setSingleAttribute("phoneNumberVerified", "true");
+            }
+            return Stream.of(localUser);
+        }
+        // 情况3：本地手机号与 UCenter 不一致（用户已自行改号），不干预，交由本地存储按其真实号码处理
+        return Stream.empty();
+    }
+
+    /**
+     * 不向管理台/常规搜索暴露未迁移的 UCenter 用户；他们仅在登录时按需迁移。
+     */
+    @Override
+    public Stream<UserModel> searchForUserStream(RealmModel realm, Map<String, String> params,
+                                                 Integer firstResult, Integer maxResults) {
+        return Stream.empty();
+    }
+
+    @Override
+    public Stream<UserModel> getGroupMembersStream(RealmModel realm, GroupModel group,
+                                                   Integer firstResult, Integer maxResults) {
+        return Stream.empty();
     }
 
     /**
