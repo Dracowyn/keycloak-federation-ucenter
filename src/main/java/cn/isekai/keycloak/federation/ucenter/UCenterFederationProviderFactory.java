@@ -5,6 +5,7 @@ import org.keycloak.Config;
 import org.keycloak.component.ComponentModel;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
+import org.keycloak.models.RealmModel;
 import org.keycloak.provider.ProviderConfigProperty;
 import org.keycloak.provider.ProviderConfigurationBuilder;
 import org.keycloak.storage.UserStorageProviderFactory;
@@ -81,8 +82,14 @@ public class UCenterFederationProviderFactory implements UserStorageProviderFact
                 .add()
                 .property().name("phone-number-verified")
                 .label("标记手机号已验证")
-                .helpText("将同步的手机号标记为已验证状态（设置 phoneNumberVerified 属性为 true）")
+                .helpText("将同步的手机号标记为已验证状态（设置 phoneNumberVerified 属性为 true）。手机号直登（短信/手机号+密码）依赖已验证标记，关闭后未迁移用户无法通过手机号登录。")
                 .defaultValue(false)
+                .type(ProviderConfigProperty.BOOLEAN_TYPE)
+                .add()
+                .property().name("email-verified")
+                .label("标记邮箱已验证")
+                .helpText("将迁移用户的邮箱标记为已验证。UCenter/Discuz 未必验证过邮箱，如需用户在 Keycloak 重新验证请关闭。默认开启以保持历史行为。")
+                .defaultValue(true)
                 .type(ProviderConfigProperty.BOOLEAN_TYPE)
                 .add()
                 .build();
@@ -104,8 +111,26 @@ public class UCenterFederationProviderFactory implements UserStorageProviderFact
 
     }
 
+    /**
+     * 组件配置更新时，销毁旧配置对应的连接池，避免旧连接与旧密码的池被继续复用
+     */
+    @Override
+    public void onUpdate(KeycloakSession session, RealmModel realm, ComponentModel oldModel, ComponentModel newModel) {
+        DbConnectionManager.shutdownInstance(new UCenterConfig(oldModel));
+        logger.info("UCenter federation provider updated, old connection pool shut down");
+    }
+
+    /**
+     * 组件被移除时，销毁其对应的连接池
+     */
+    @Override
+    public void preRemove(KeycloakSession session, RealmModel realm, ComponentModel model) {
+        DbConnectionManager.shutdownInstance(new UCenterConfig(model));
+        logger.info("UCenter federation provider removed, connection pool shut down");
+    }
+
     @Override
     public void close() {
-
+        DbConnectionManager.shutdownAll();
     }
 }

@@ -63,7 +63,18 @@ public class UCenterUtils {
      * @return 如果验证成功返回 true，否则返回 false
      */
     public static boolean validatePassword(String password, String hash, String salt) {
-        return hash.equals(makeHash(password, salt));
+        // 参数为空直接判定失败，避免向 makeHash/md5 传入 null 触发 NPE
+        if (password == null || hash == null) {
+            return false;
+        }
+        String computed = makeHash(password, salt);
+        if (computed == null) {
+            return false;
+        }
+        // 使用常数时间比较，避免基于比较耗时的旁路攻击，与 bcrypt 路径保持一致
+        return MessageDigest.isEqual(
+                hash.getBytes(StandardCharsets.UTF_8),
+                computed.getBytes(StandardCharsets.UTF_8));
     }
 
     /**
@@ -99,7 +110,23 @@ public class UCenterUtils {
      * @return 如果验证成功返回 true，否则返回 false
      */
     public static boolean validatePassword(String password, String hash) {
-        return BCrypt.checkpw(password, hash);
+        // 参数为空直接判定失败，避免向 BCrypt 传入 null
+        if (password == null || hash == null || hash.isEmpty()) {
+            return false;
+        }
+        // UCenter 1.7.0+ 的 bcrypt 哈希以 "$2" 开头；salt 为空但库中残留 32 位 MD5、
+        // 空串等非法格式时并非合法 bcrypt，直接判定失败，避免打穿到调用方
+        if (!hash.startsWith("$2")) {
+            logger.debug("Password hash is not a bcrypt hash, rejecting validation");
+            return false;
+        }
+        try {
+            return BCrypt.checkpw(password, hash);
+        } catch (IllegalArgumentException e) {
+            // vendored BCrypt 对非法盐格式会直接抛 IllegalArgumentException，捕获后判定失败
+            logger.warn("Invalid bcrypt hash format, rejecting password validation", e);
+            return false;
+        }
     }
 
 }

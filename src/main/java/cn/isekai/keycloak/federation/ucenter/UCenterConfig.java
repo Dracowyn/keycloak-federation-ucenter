@@ -17,6 +17,7 @@ public class UCenterConfig {
     public boolean ucenter170;
     public boolean phoneNumberEnabled;
     public boolean phoneNumberVerified;
+    public boolean emailVerified;
     
     private Boolean autoDetectedVersion = null;
 
@@ -43,6 +44,9 @@ public class UCenterConfig {
         this.ucenter170 = Boolean.parseBoolean(config.getFirst("ucenter-170"));
         this.phoneNumberEnabled = Boolean.parseBoolean(config.getFirst("phone-number-enabled"));
         this.phoneNumberVerified = Boolean.parseBoolean(config.getFirst("phone-number-verified"));
+        // 既有部署的组件配置中没有该键，未配置时默认 true 以保持历史行为
+        String emailVerifiedRaw = config.getFirst("email-verified");
+        this.emailVerified = emailVerifiedRaw == null || Boolean.parseBoolean(emailVerifiedRaw);
     }
 
     /**
@@ -143,10 +147,19 @@ public class UCenterConfig {
     
     /**
      * 获取是否标记手机号已验证
-     * 
+     *
      * @return 是否标记手机号已验证
      */
     public boolean getPhoneNumberVerified() {
         return this.phoneNumberVerified;
+    }
+
+    /**
+     * 获取是否将迁移用户的邮箱标记为已验证
+     *
+     * @return 是否标记邮箱已验证
+     */
+    public boolean getEmailVerified() {
+        return this.emailVerified;
     }
 }

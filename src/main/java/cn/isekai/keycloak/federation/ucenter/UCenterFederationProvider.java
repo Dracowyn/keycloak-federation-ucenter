@@ -18,6 +18,7 @@ import org.keycloak.storage.user.UserQueryProvider;
 
 import java.sql.*;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 public class UCenterFederationProvider implements UserStorageProvider,
@@ -26,6 +27,9 @@ public class UCenterFederationProvider implements UserStorageProvider,
         CredentialInputValidator,
         CredentialInputUpdater {
     private static final Logger logger = Logger.getLogger(UCenterFederationProvider.class);
+
+    // findBy 会被拼接进 SQL 列名，限定为白名单防止未来误用导致列名注入
+    private static final Set<String> ALLOWED_FIND_BY = Set.of("username", "email", "uid");
 
     protected KeycloakSession session;
     protected ComponentModel model;
@@ -74,6 +78,11 @@ public class UCenterFederationProvider implements UserStorageProvider,
      * @return UserData
      */
     public UserData getUser(String findBy, Object condition, Class<?> conditionType, RealmModel realm) {
+        // 校验查询列名：findBy 会被拼接进 SQL，只允许白名单内的列，防止列名注入
+        if (!ALLOWED_FIND_BY.contains(findBy)) {
+            logger.warn("Rejected getUser with disallowed findBy column: " + findBy);
+            return null;
+        }
         // 初始化返回值
         UserData userData = null;
         Connection conn = null;
@@ -100,7 +109,7 @@ public class UCenterFederationProvider implements UserStorageProvider,
                 try (ResultSet rs = stmt.executeQuery()) {
                     if (rs.next()) {
                         // 找到用户（手机号遵循 phone-number-verified 配置）
-                        userData = mapUserData(rs, realm, false);
+                        userData = mapUserData(rs, realm);
                     }
                 }
             }
@@ -118,31 +127,28 @@ public class UCenterFederationProvider implements UserStorageProvider,
     /**
      * 将 members 表结果集当前行映射为 UserData。
      *
-     * @param rs                 已定位到目标行的结果集
-     * @param realm              RealmModel
-     * @param forcePhoneVerified true 时强制把同步的手机号标记为已验证（手机号登录路径需要），
-     *                           false 时遵循 phone-number-verified 配置
+     * @param rs    已定位到目标行的结果集
+     * @param realm RealmModel
      * @return 映射后的 UserData
      */
-    private UserData mapUserData(ResultSet rs, RealmModel realm, boolean forcePhoneVerified) throws SQLException {
+    private UserData mapUserData(ResultSet rs, RealmModel realm) throws SQLException {
         UserData userData = new UserData(this.session, realm, this.model);
         userData.setUserId(rs.getString("uid"));
         userData.setEmail(rs.getString("email"));
         userData.setUsername(rs.getString("username"));
         userData.setPasswordHash(rs.getString("password"), rs.getString("salt"));
         userData.setCreatedTimestamp(rs.getLong("regdate") * 1000);
-        applyPhoneNumber(userData, rs, forcePhoneVerified);
+        applyPhoneNumber(userData, rs);
         return userData;
     }
 
     /**
      * 从结果集读取 secmobicc/secmobile 并写入手机号（仅在启用手机号同步且为 UCenter 1.7.0+ 时生效）。
-     *
-     * @param forceVerified true 时强制标记手机号已验证；手机号登录路径必须为 true，
-     *                      否则 phone-provider 的 UserUtils 只认 phoneNumberVerified=true 的用户，无法定位；
-     *                      false 时遵循 phone-number-verified 配置
+     * 手机号是否标记为已验证一律遵循 phone-number-verified 配置：安全上绝不在未认证的查询路径上
+     * 强制标记为已验证；是否信任 UCenter 的 secmobile 由管理员通过该配置决定
+     * （关闭时手机号直登对未验证用户不可用，这是预期行为）。
      */
-    private void applyPhoneNumber(UserData userData, ResultSet rs, boolean forceVerified) {
+    private void applyPhoneNumber(UserData userData, ResultSet rs) {
         if (!config.getPhoneNumberEnabled() || !isUCenter170) {
             return;
         }
@@ -151,8 +157,9 @@ public class UCenterFederationProvider implements UserStorageProvider,
                     rs.getString("secmobicc"), rs.getString("secmobile"));
             if (fullPhoneNumber != null) {
                 userData.setPhoneNumber(fullPhoneNumber);
-                userData.setPhoneNumberVerified(forceVerified || config.getPhoneNumberVerified());
-                logger.info("Phone number synced for user " + userData.getUsername() + ": " + fullPhoneNumber);
+                userData.setPhoneNumberVerified(config.getPhoneNumberVerified());
+                logger.debug("Phone number synced for user " + userData.getUsername() + ": "
+                        + maskPhoneNumber(fullPhoneNumber));
             } else {
                 logger.debug("Skipping phone number for user " + userData.getUsername() +
                         ": secmobicc/secmobile empty or invalid");
@@ -164,8 +171,34 @@ public class UCenterFederationProvider implements UserStorageProvider,
     }
 
     /**
+     * 手机号脱敏，仅保留 "+区号 " 前缀与号码末 4 位，中间以 * 替代，供日志输出避免泄露完整号码。
+     *
+     * @param fullPhoneNumber 形如 "+86 13800138000" 的完整手机号
+     * @return 脱敏后的字符串，如 "+86 *******8000"
+     */
+    private static String maskPhoneNumber(String fullPhoneNumber) {
+        if (fullPhoneNumber == null) {
+            return null;
+        }
+        int spaceIndex = fullPhoneNumber.indexOf(' ');
+        String prefix = spaceIndex >= 0 ? fullPhoneNumber.substring(0, spaceIndex + 1) : "";
+        String number = spaceIndex >= 0 ? fullPhoneNumber.substring(spaceIndex + 1) : fullPhoneNumber;
+        if (number.length() <= 4) {
+            return prefix + number;
+        }
+        int maskedLen = number.length() - 4;
+        StringBuilder sb = new StringBuilder(prefix);
+        for (int i = 0; i < maskedLen; i++) {
+            sb.append('*');
+        }
+        sb.append(number.substring(maskedLen));
+        return sb.toString();
+    }
+
+    /**
      * 按手机号反查 UCenter 用户，用于短信登录 / 手机号+密码登录时定位尚未迁移的用户。
-     * 依据 UCenter 1.7.0+ 的 secmobicc/secmobile 字段匹配，命中的手机号强制标记为已验证。
+     * 依据 UCenter 1.7.0+ 的 secmobicc/secmobile 字段匹配，命中用户的手机号是否标记已验证
+     * 遵循 phone-number-verified 配置（不在此未认证路径上强制标记）。
      *
      * @param areaCode 区号（不带 +）
      * @param number   号码（纯数字）
@@ -192,7 +225,7 @@ public class UCenterFederationProvider implements UserStorageProvider,
                 stmt.setString(3, "+" + areaCode);
                 try (ResultSet rs = stmt.executeQuery()) {
                     if (rs.next()) {
-                        return mapUserData(rs, realm, true);
+                        return mapUserData(rs, realm);
                     }
                 }
             }
@@ -277,22 +310,21 @@ public class UCenterFederationProvider implements UserStorageProvider,
             return Stream.of(userData.getLocalUser(realm));
         }
 
-        // 已迁移用户：确保本地手机号属性处于"可被手机号登录"的状态再返回。
+        // 已迁移用户：按本地手机号属性状态决定如何返回。
         // Keycloak 会按用户 ID 对聚合结果去重，故这里可安全返回该本地用户。
         String localPhone = localUser.getFirstAttribute("phoneNumber");
         if (localPhone == null) {
-            // 情况1：在启用手机号同步之前迁移的老用户，本地无 phoneNumber 属性 → 回填
+            // 情况1：在启用手机号同步之前迁移的老用户，本地无 phoneNumber 属性 → 回填。
+            // 是否标记已验证遵循 phone-number-verified 配置，绝不在未认证查询路径上强制标记。
             localUser.setSingleAttribute("phoneNumber", userData.getPhoneNumber());
-            localUser.setSingleAttribute("phoneNumberVerified", "true");
+            localUser.setSingleAttribute("phoneNumberVerified",
+                    config.getPhoneNumberVerified() ? "true" : "false");
             return Stream.of(localUser);
         }
         if (localPhone.equals(userData.getPhoneNumber())) {
-            // 情况2：手机号与 UCenter 一致，但可能以 phone-number-verified=false 迁移而仍未验证。
-            // phone-provider 的 UserUtils 只认 phoneNumberVerified=true，否则会把该用户过滤掉
-            // 导致手机号登录静默失败 → 在此补标为已验证
-            if (!"true".equals(localUser.getFirstAttribute("phoneNumberVerified"))) {
-                localUser.setSingleAttribute("phoneNumberVerified", "true");
-            }
+            // 情况2：本地手机号与 UCenter 一致，原样返回本地用户，绝不改动其 phoneNumberVerified。
+            // 安全上不在此未认证查询路径上翻转已验证状态：是否信任 UCenter 手机号由管理员通过
+            // phone-number-verified 配置在迁移时决定，配置关闭时未验证用户无法用手机号直登，这是预期行为。
             return Stream.of(localUser);
         }
         // 情况3：本地手机号与 UCenter 不一致（用户已自行改号），不干预，交由本地存储按其真实号码处理
@@ -333,7 +365,13 @@ public class UCenterFederationProvider implements UserStorageProvider,
         String uidStr = user.getFirstAttribute("ucenter-uid");
         UserData ucenterUser;
         if (uidStr != null) {
-            ucenterUser = getUser("uid", Integer.parseInt(uidStr), realm);
+            try {
+                ucenterUser = getUser("uid", Integer.parseInt(uidStr), realm);
+            } catch (NumberFormatException e) {
+                // ucenter-uid 属性异常（非数字）时回退为按用户名查询
+                logger.warn("Invalid ucenter-uid attribute '" + uidStr + "', falling back to username lookup");
+                ucenterUser = getUser("username", user.getUsername(), realm);
+            }
         } else {
             ucenterUser = getUser("username", user.getUsername(), realm);
         }
@@ -347,17 +385,24 @@ public class UCenterFederationProvider implements UserStorageProvider,
         if (fullSync) {
             // 当完全同步模式启用时，如果UCenter用户密码验证成功
             if (ucenterUser.validatePassword(passwd.getChallengeResponse())) {
-                // 验证存储的密码并在需要时更新
-                credentialModelListStream.findFirst().ifPresent(credentialModel -> {
+                // 确保本地凭据与 UCenter 保持一致：首登（本地无凭据）或本地哈希漂移（不匹配）时
+                // 都写入/刷新本地凭据。注意 updateCredential 短路已返回 false，本地存储会真正落库。
+                CredentialModel credentialModel = credentialModelListStream.findFirst().orElse(null);
+                boolean shouldUpdate;
+                if (credentialModel == null) {
+                    // 首登：本地尚无凭据，需建立本地凭据
+                    shouldUpdate = true;
+                } else {
                     PasswordCredentialModel storedPassword = PasswordCredentialModel
                             .createFromCredentialModel(credentialModel);
                     PasswordHashProvider hash = session.getProvider(PasswordHashProvider.class,
                             storedPassword.getPasswordCredentialData().getAlgorithm());
-                    if (hash != null && !hash.verify(passwd.getChallengeResponse(), storedPassword)) {
-                        // 如果本地存储的密码和UCenter用户的密码不匹配，更新本地存储的密码
-                        user.credentialManager().updateCredential(passwd);
-                    }
-                });
+                    // 本地哈希与输入不一致（漂移）时刷新；hash provider 缺失时保持原有判空不处理
+                    shouldUpdate = hash != null && !hash.verify(passwd.getChallengeResponse(), storedPassword);
+                }
+                if (shouldUpdate) {
+                    user.credentialManager().updateCredential(passwd);
+                }
                 return true;
             }
         } else {
@@ -373,12 +418,17 @@ public class UCenterFederationProvider implements UserStorageProvider,
     }
 
     /**
-     * 更新UCenter密码
+     * 更新密码。
+     * <p>
+     * 短路语义说明：Keycloak 的 UserCredentialManager.updateCredential 会先调用本 federation
+     * provider 的 CredentialInputUpdater，任一 updater 返回 true 即短路，本地 PasswordCredentialProvider
+     * 不再执行、本地哈希得不到更新。为实现 UCenter + 本地双写，本方法在完全同步模式下把新密码写回
+     * UCenter 后**返回 false**，让调用链继续落到本地存储，二者同时得到最新哈希；否则本地哈希会永远过期。
      *
      * @param realm RealmModel
      * @param user  UserModel
      * @param input CredentialInput
-     * @return boolean
+     * @return 一律返回 false（不短路），以便本地存储同步更新密码
      */
     @Override
     public boolean updateCredential(RealmModel realm, UserModel user, CredentialInput input) {
@@ -403,7 +453,6 @@ public class UCenterFederationProvider implements UserStorageProvider,
                 passwordHash = UCenterUtils.makeHash(input.getChallengeResponse(), salt);
             }
 
-            boolean result = false;
             Connection conn = null;
             try {
                 conn = getConnection();
@@ -415,7 +464,9 @@ public class UCenterFederationProvider implements UserStorageProvider,
                     stmt.setString(2, salt);
                     stmt.setInt(3, Integer.parseInt(uidStr));
 
-                    result = stmt.executeUpdate() > 0;
+                    if (stmt.executeUpdate() == 0) {
+                        logger.warn("No UCenter row updated for password change, uid=" + uidStr);
+                    }
                 }
             } catch (Exception e) {
                 logger.error("Failed to update user password at UCenter", e);
@@ -424,8 +475,8 @@ public class UCenterFederationProvider implements UserStorageProvider,
                     connectionManager.releaseConnection(conn);
                 }
             }
-            return result;
         }
+        // 返回 false 让本地存储的 PasswordCredentialProvider 继续执行，实现 UCenter+本地双写
         return false;
     }
 
