@@ -23,5 +23,6 @@ Keycloak UCenter用户同步插件
 ### 可选配置项
 - **UCenter version is 1.7.0 or above**：UCenter 1.7.0+（Discuz!X3.5）请开启，密码校验将走 BCrypt。
 - **启用手机号同步**：从 UCenter 1.7.0+ 的 secmobicc/secmobile 字段读取手机号，写入用户的 phoneNumber 属性。
-- **标记手机号已验证**：将同步的手机号标记为已验证（phoneNumberVerified 设为 true）。
-- **Sync Users to UCenter**：开启后为双向同步，在 Keycloak 侧修改密码会写回 UCenter 数据库。
+- **标记手机号已验证**：将同步的手机号标记为已验证（phoneNumberVerified 设为 true）。手机号直登（短信/手机号+密码登录未迁移用户）依赖该配置开启；关闭时插件绝不会把手机号标记为已验证，未验证用户无法用手机号直登。
+- **标记邮箱已验证**：将迁移用户的邮箱标记为已验证（emailVerified 设为 true），默认开启以保持历史行为。UCenter/Discuz 未必验证过邮箱，如需用户在 Keycloak 重新验证请关闭。
+- **Sync Users to UCenter**：开启后为双向同步。在 Keycloak 侧修改密码会写回 UCenter 数据库，同时本地凭据也会同步更新（双写）；用户在 UCenter/Discuz 侧改密后，下次用新密码登录 Keycloak 时本地凭据自动刷新。
