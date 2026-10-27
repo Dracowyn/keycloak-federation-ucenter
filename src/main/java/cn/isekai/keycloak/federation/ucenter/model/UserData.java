@@ -24,15 +24,11 @@ public class UserData extends AbstractUserAdapterFederatedStorage {
         super(session, realm, storageProviderModel);
         model = storageProviderModel;
         this.emailVerified = new UCenterConfig(storageProviderModel).getEmailVerified();
-
-        this.setEnabled(true);
-        this.setEmailVerified(this.emailVerified);
     }
 
     protected String userId, email, userName, passwordHash, salt;
     protected Long createdTime;
     protected String phoneNumber;
-    protected boolean phoneNumberVerified;
 
     public String getUserId() {
         return userId;
@@ -40,6 +36,7 @@ public class UserData extends AbstractUserAdapterFederatedStorage {
 
     public void setUserId(String userId) {
         this.userId = userId;
+        this.storageId = null;
     }
 
     @Override
@@ -50,6 +47,9 @@ public class UserData extends AbstractUserAdapterFederatedStorage {
 
     @Override
     public String getId() {
+        if (userId == null || userId.isBlank()) {
+            throw new IllegalStateException("UCenter uid must be set before accessing the user ID");
+        }
         if (storageId == null) {
             storageId = new StorageId(model.getId(), this.userId);
         }
@@ -130,14 +130,6 @@ public class UserData extends AbstractUserAdapterFederatedStorage {
     public void setPhoneNumber(String phoneNumber) {
         this.phoneNumber = phoneNumber;
     }
-    
-    public boolean isPhoneNumberVerified() {
-        return phoneNumberVerified;
-    }
-    
-    public void setPhoneNumberVerified(boolean phoneNumberVerified) {
-        this.phoneNumberVerified = phoneNumberVerified;
-    }
 
     /**
      * 获取本地用户，如果不存在则自动创建
@@ -146,6 +138,9 @@ public class UserData extends AbstractUserAdapterFederatedStorage {
      * @return UserModel
      */
     public UserModel getLocalUser(RealmModel realm) {
+        if (userId == null || userId.isBlank()) {
+            return null;
+        }
         UserModel localUser = UserStoragePrivateUtil.userLocalStorage(session).getUserByUsername(realm, this.getUsername());
         if (localUser == null) {
             logger.info("Local user not found, auto create user form UCenter: " + this.getUsername());
@@ -154,13 +149,13 @@ public class UserData extends AbstractUserAdapterFederatedStorage {
             try {
                 localUser = UserStoragePrivateUtil.userLocalStorage(session).addUser(realm, this.getUsername());
             } catch (ModelDuplicateException e) {
-                // 并发双请求同时即时迁移会触发用户名唯一约束冲突：另一个请求已创建该用户，
-                // 重新查询一次并返回；仍查不到（对方事务未提交）才原样抛出，由用户重试
+                // 并发迁移冲突后也必须校验归属，不能接管同名的本地或其他联邦用户。
+                // 若对方事务尚未提交而查不到用户，则原样抛出异常。
                 logger.info("Concurrent JIT migration detected, reloading local user: " + this.getUsername());
                 UserModel existing = UserStoragePrivateUtil.userLocalStorage(session)
                         .getUserByUsername(realm, this.getUsername());
                 if (existing != null) {
-                    return existing;
+                    return isLinkedUser(existing) ? existing : null;
                 }
                 throw e;
             }
@@ -176,12 +171,18 @@ public class UserData extends AbstractUserAdapterFederatedStorage {
             // 设置手机号属性
             if (this.phoneNumber != null && !this.phoneNumber.isEmpty()) {
                 localUser.setSingleAttribute("phoneNumber", this.phoneNumber);
-                localUser.setSingleAttribute("phoneNumberVerified",
-                    this.phoneNumberVerified ? "true" : "false");
             }
+            // 查询迁移不代表密码验证成功；认证成功后由提供者单独提升手机号信任。
+            localUser.setSingleAttribute("phoneNumberVerified", "false");
 
             return localUser;
         }
-        return localUser;
+        return isLinkedUser(localUser) ? localUser : null;
+    }
+
+    private boolean isLinkedUser(UserModel user) {
+        return userId != null && !userId.isBlank()
+                && model.getId().equals(user.getFederationLink())
+                && userId.equals(user.getFirstAttribute("ucenter-uid"));
     }
 }

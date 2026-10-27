@@ -7,14 +7,14 @@ import org.keycloak.credential.CredentialInput;
 import org.keycloak.credential.CredentialInputUpdater;
 import org.keycloak.credential.CredentialInputValidator;
 import org.keycloak.credential.CredentialModel;
-import org.keycloak.credential.hash.PasswordHashProvider;
 import org.keycloak.models.*;
 import org.keycloak.models.credential.PasswordCredentialModel;
 import org.keycloak.storage.StorageId;
-import org.keycloak.storage.UserStoragePrivateUtil;
 import org.keycloak.storage.UserStorageProvider;
 import org.keycloak.storage.user.UserLookupProvider;
 import org.keycloak.storage.user.UserQueryProvider;
+import org.keycloak.policy.PasswordPolicyManagerProvider;
+import org.keycloak.policy.PolicyError;
 
 import java.sql.*;
 import java.util.Map;
@@ -108,7 +108,7 @@ public class UCenterFederationProvider implements UserStorageProvider,
                 // 执行查询并处理结果集
                 try (ResultSet rs = stmt.executeQuery()) {
                     if (rs.next()) {
-                        // 找到用户（手机号遵循 phone-number-verified 配置）
+                        // 查询仅映射资料，不代表已验证密码或手机号归属。
                         userData = mapUserData(rs, realm);
                     }
                 }
@@ -143,10 +143,7 @@ public class UCenterFederationProvider implements UserStorageProvider,
     }
 
     /**
-     * 从结果集读取 secmobicc/secmobile 并写入手机号（仅在启用手机号同步且为 UCenter 1.7.0+ 时生效）。
-     * 手机号是否标记为已验证一律遵循 phone-number-verified 配置：安全上绝不在未认证的查询路径上
-     * 强制标记为已验证；是否信任 UCenter 的 secmobile 由管理员通过该配置决定
-     * （关闭时手机号直登对未验证用户不可用，这是预期行为）。
+     * 从结果集读取手机号；查询只携带号码，不赋予已验证状态。
      */
     private void applyPhoneNumber(UserData userData, ResultSet rs) {
         if (!config.getPhoneNumberEnabled() || !isUCenter170) {
@@ -157,7 +154,6 @@ public class UCenterFederationProvider implements UserStorageProvider,
                     rs.getString("secmobicc"), rs.getString("secmobile"));
             if (fullPhoneNumber != null) {
                 userData.setPhoneNumber(fullPhoneNumber);
-                userData.setPhoneNumberVerified(config.getPhoneNumberVerified());
                 logger.debug("Phone number synced for user " + userData.getUsername() + ": "
                         + maskPhoneNumber(fullPhoneNumber));
             } else {
@@ -197,8 +193,7 @@ public class UCenterFederationProvider implements UserStorageProvider,
 
     /**
      * 按手机号反查 UCenter 用户，用于短信登录 / 手机号+密码登录时定位尚未迁移的用户。
-     * 依据 UCenter 1.7.0+ 的 secmobicc/secmobile 字段匹配，命中用户的手机号是否标记已验证
-     * 遵循 phone-number-verified 配置（不在此未认证路径上强制标记）。
+     * 查询只定位账号，不代表已证明号码归属。
      *
      * @param areaCode 区号（不带 +）
      * @param number   号码（纯数字）
@@ -226,6 +221,21 @@ public class UCenterFederationProvider implements UserStorageProvider,
                 try (ResultSet rs = stmt.executeQuery()) {
                     if (rs.next()) {
                         return mapUserData(rs, realm);
+                    }
+                }
+            }
+            // 精确查询保留普通索引；仅未命中时流式扫描历史格式，复用迁移的规范化函数。
+            // 不依赖 MySQL 8 的 REGEXP_REPLACE，也不在索引列上套函数。
+            String expected = "+" + areaCode + " " + number;
+            try (var stmt = conn.prepareStatement("SELECT * FROM `" + table + "` ORDER BY `uid`",
+                    ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
+                stmt.setFetchSize(Integer.MIN_VALUE);
+                try (ResultSet rs = stmt.executeQuery()) {
+                    while (rs.next()) {
+                        if (expected.equals(PhoneNumberUtils.formatUCenterPhone(
+                                rs.getString("secmobicc"), rs.getString("secmobile")))) {
+                            return mapUserData(rs, realm);
+                        }
                     }
                 }
             }
@@ -303,32 +313,19 @@ public class UCenterFederationProvider implements UserStorageProvider,
             return Stream.empty();
         }
 
-        UserModel localUser = UserStoragePrivateUtil.userLocalStorage(session)
-                .getUserByUsername(realm, userData.getUsername());
+        // getLocalUser 对已有账号（含并发迁移）同时检查 provider 与 uid。
+        UserModel localUser = userData.getLocalUser(realm);
         if (localUser == null) {
-            // 未迁移：即时迁移并返回，使 phone-provider 能按手机号完成登录
-            return Stream.of(userData.getLocalUser(realm));
+            return Stream.empty();
         }
-
-        // 已迁移用户：按本地手机号属性状态决定如何返回。
-        // Keycloak 会按用户 ID 对聚合结果去重，故这里可安全返回该本地用户。
         String localPhone = localUser.getFirstAttribute("phoneNumber");
         if (localPhone == null) {
-            // 情况1：在启用手机号同步之前迁移的老用户，本地无 phoneNumber 属性 → 回填。
-            // 是否标记已验证遵循 phone-number-verified 配置，绝不在未认证查询路径上强制标记。
             localUser.setSingleAttribute("phoneNumber", userData.getPhoneNumber());
-            localUser.setSingleAttribute("phoneNumberVerified",
-                    config.getPhoneNumberVerified() ? "true" : "false");
+            localUser.setSingleAttribute("phoneNumberVerified", "false");
             return Stream.of(localUser);
         }
-        if (localPhone.equals(userData.getPhoneNumber())) {
-            // 情况2：本地手机号与 UCenter 一致，原样返回本地用户，绝不改动其 phoneNumberVerified。
-            // 安全上不在此未认证查询路径上翻转已验证状态：是否信任 UCenter 手机号由管理员通过
-            // phone-number-verified 配置在迁移时决定，配置关闭时未验证用户无法用手机号直登，这是预期行为。
-            return Stream.of(localUser);
-        }
-        // 情况3：本地手机号与 UCenter 不一致（用户已自行改号），不干预，交由本地存储按其真实号码处理
-        return Stream.empty();
+        // 用户自行改号时不覆盖；已有已验证状态也不因查询而改变。
+        return localPhone.equals(userData.getPhoneNumber()) ? Stream.of(localUser) : Stream.empty();
     }
 
     /**
@@ -347,137 +344,124 @@ public class UCenterFederationProvider implements UserStorageProvider,
     }
 
     /**
-     * 验证密码方法，当启用完全同步模式时，如果本地存储的密码和UCenter用户的密码不匹配，更新本地存储的密码
-     * 当禁用完全同步模式时，只有当没有本地账户时才使用UCenter用户验证
-     * 注意：密码验证使用 UserData 中的 validatePassword 方法，该方法会根据 salt 是否为空自动选择算法
-     *
-     * @param realm  RealmModel
-     * @param user   UserModel
-     * @param passwd CredentialInput
-     * @return boolean
+     * 全同步仅信任 UCenter，清除历史本地密码以阻断 Keycloak 的本地验证回退。
+     * 单次迁移仅在本地无密码时验证 UCenter，成功后本地凭据成为权威源。
      */
     @Override
     public boolean isValid(RealmModel realm, UserModel user, CredentialInput passwd) {
-        // 从存储的凭据中获取密码凭据流
-        Stream<CredentialModel> credentialModelListStream = user.credentialManager()
-                .getStoredCredentialsByTypeStream(PasswordCredentialModel.TYPE);
-        // 根据用户属性获取UCenter用户
-        String uidStr = user.getFirstAttribute("ucenter-uid");
-        UserData ucenterUser;
-        if (uidStr != null) {
-            try {
-                ucenterUser = getUser("uid", Integer.parseInt(uidStr), realm);
-            } catch (NumberFormatException e) {
-                // ucenter-uid 属性异常（非数字）时回退为按用户名查询
-                logger.warn("Invalid ucenter-uid attribute '" + uidStr + "', falling back to username lookup");
-                ucenterUser = getUser("username", user.getUsername(), realm);
-            }
-        } else {
-            ucenterUser = getUser("username", user.getUsername(), realm);
-        }
-
-        // 如果UCenter用户不存在，验证失败
-        if (ucenterUser == null) {
+        if (!supportsCredentialType(passwd.getType()) || !model.getId().equals(user.getFederationLink())) {
             return false;
         }
-        // 查看配置是否启用完全同步模式
-        boolean fullSync = this.config.getFullSyncEnabled();
+        boolean fullSync = config.getFullSyncEnabled();
         if (fullSync) {
-            // 当完全同步模式启用时，如果UCenter用户密码验证成功
-            if (ucenterUser.validatePassword(passwd.getChallengeResponse())) {
-                // 确保本地凭据与 UCenter 保持一致：首登（本地无凭据）或本地哈希漂移（不匹配）时
-                // 都写入/刷新本地凭据。注意 updateCredential 短路已返回 false，本地存储会真正落库。
-                CredentialModel credentialModel = credentialModelListStream.findFirst().orElse(null);
-                boolean shouldUpdate;
-                if (credentialModel == null) {
-                    // 首登：本地尚无凭据，需建立本地凭据
-                    shouldUpdate = true;
-                } else {
-                    PasswordCredentialModel storedPassword = PasswordCredentialModel
-                            .createFromCredentialModel(credentialModel);
-                    PasswordHashProvider hash = session.getProvider(PasswordHashProvider.class,
-                            storedPassword.getPasswordCredentialData().getAlgorithm());
-                    // 本地哈希与输入不一致（漂移）时刷新；hash provider 缺失时保持原有判空不处理
-                    shouldUpdate = hash != null && !hash.verify(passwd.getChallengeResponse(), storedPassword);
-                }
-                if (shouldUpdate) {
-                    user.credentialManager().updateCredential(passwd);
-                }
-                return true;
-            }
+            removeLocalPasswords(user);
         } else {
-            // 当完全同步模式禁用时，只有当没有本地账户时才使用UCenter用户验证
-            if (credentialModelListStream.findAny().isEmpty() &&
-                    ucenterUser.validatePassword(passwd.getChallengeResponse())) {
-                // 如果UCenter用户密码验证成功，更新本地存储的密码
-                user.credentialManager().updateCredential(passwd);
-                return true;
+            try (Stream<CredentialModel> credentials = user.credentialManager()
+                    .getStoredCredentialsByTypeStream(PasswordCredentialModel.TYPE)) {
+                if (credentials.findAny().isPresent()) {
+                    return false;
+                }
             }
         }
-        return false;
+        String uid = user.getFirstAttribute("ucenter-uid");
+        if (uid == null || passwd.getChallengeResponse() == null) {
+            return false;
+        }
+        UserData ucenterUser;
+        try {
+            ucenterUser = getUser("uid", Integer.parseInt(uid), realm);
+        } catch (NumberFormatException e) {
+            logger.warn("Invalid ucenter-uid attribute; refusing username fallback");
+            return false;
+        }
+        if (ucenterUser == null || !uid.equals(ucenterUser.getUserId())
+                || !ucenterUser.validatePassword(passwd.getChallengeResponse())) {
+            return false;
+        }
+        if (!fullSync && !user.credentialManager().updateCredential(passwd)) {
+            throw new ModelException("Failed to migrate UCenter password");
+        }
+        // 只有成功证明 UCenter 密码后才允许信任相同号码，绝不覆盖用户自行修改的号码。
+        String phone = ucenterUser.getPhoneNumber();
+        if (phone != null) {
+            String localPhone = user.getFirstAttribute("phoneNumber");
+            if (localPhone == null) {
+                user.setSingleAttribute("phoneNumber", phone);
+                user.setSingleAttribute("phoneNumberVerified", "false");
+            }
+            if ((localPhone == null || phone.equals(localPhone)) && config.getPhoneNumberVerified()) {
+                user.setSingleAttribute("phoneNumberVerified", "true");
+            }
+        }
+        return true;
+    }
+
+    private void removeLocalPasswords(UserModel user) {
+        // 先关闭读取流再删除，避免修改正在遍历的存储结果集。
+        java.util.List<String> ids;
+        try (Stream<CredentialModel> credentials = user.credentialManager()
+                .getStoredCredentialsByTypeStream(PasswordCredentialModel.TYPE)) {
+            ids = credentials.map(CredentialModel::getId).toList();
+        }
+        for (String id : ids) {
+            if (!user.credentialManager().removeStoredCredentialById(id)) {
+                throw new ModelException("Failed to invalidate local UCenter password");
+            }
+        }
     }
 
     /**
-     * 更新密码。
-     * <p>
-     * 短路语义说明：Keycloak 的 UserCredentialManager.updateCredential 会先调用本 federation
-     * provider 的 CredentialInputUpdater，任一 updater 返回 true 即短路，本地 PasswordCredentialProvider
-     * 不再执行、本地哈希得不到更新。为实现 UCenter + 本地双写，本方法在完全同步模式下把新密码写回
-     * UCenter 后**返回 false**，让调用链继续落到本地存储，二者同时得到最新哈希；否则本地哈希会永远过期。
-     *
-     * @param realm RealmModel
-     * @param user  UserModel
-     * @param input CredentialInput
-     * @return 一律返回 false（不短路），以便本地存储同步更新密码
+     * 全同步写入 UCenter 成功后返回 true，阻止继续创建本地密码。
+     * 失败标记 Keycloak 事务回滚并抛出异常，不能伪装成本地更新成功。
      */
     @Override
     public boolean updateCredential(RealmModel realm, UserModel user, CredentialInput input) {
-        //如果输入类型为密码并且用户的联合链接等于此模型的ID，并且启用了完全同步则更改ucenter中的用户密码
-        if (PasswordCredentialModel.TYPE.equals(input.getType()) && this.model.getId().equals(user.getFederationLink())
-                && this.config.getFullSyncEnabled()) {
-
-            String uidStr = user.getFirstAttribute("ucenter-uid");
-            if (uidStr == null) {
-                return false;
+        if (!supportsCredentialType(input.getType()) || !model.getId().equals(user.getFederationLink())
+                || !config.getFullSyncEnabled()) {
+            return false;
+        }
+        Connection conn = null;
+        try {
+            String uid = user.getFirstAttribute("ucenter-uid");
+            if (uid == null || input.getChallengeResponse() == null) {
+                throw new ModelException("Missing UCenter uid or password");
             }
-
-            //创建盐和密码哈希
-            // 如果是UCenter 1.7.0 及以上版本，使用bcrypt算法
-            String passwordHash;
-            String salt;
-            if (this.isUCenter170) {
-                passwordHash = UCenterUtils.bcrypt(input.getChallengeResponse());
-                salt = "";
-            } else {
-                salt = UCenterUtils.makeSalt();
-                passwordHash = UCenterUtils.makeHash(input.getChallengeResponse(), salt);
+            int userId = Integer.parseInt(uid);
+            // 短路本地 PasswordCredentialProvider 后仍须执行 Keycloak 密码策略。
+            PolicyError error = session.getProvider(PasswordPolicyManagerProvider.class)
+                    .validate(realm, user, input.getChallengeResponse());
+            if (error != null) {
+                throw new ModelException(error.getMessage(), error.getParameters());
             }
-
-            Connection conn = null;
-            try {
-                conn = getConnection();
-                try (var stmt = conn.prepareStatement(
-                        "UPDATE `" + config.getTable("members") + "` SET `password`=?, `salt`=? WHERE `uid`=?")) {
-                    logger.info("Update user password at UCenter: " + user.getUsername());
-
-                    stmt.setString(1, passwordHash);
-                    stmt.setString(2, salt);
-                    stmt.setInt(3, Integer.parseInt(uidStr));
-
-                    if (stmt.executeUpdate() == 0) {
-                        logger.warn("No UCenter row updated for password change, uid=" + uidStr);
-                    }
+            String salt = isUCenter170 ? "" : UCenterUtils.makeSalt();
+            String hash = isUCenter170 ? UCenterUtils.bcrypt(input.getChallengeResponse())
+                    : UCenterUtils.makeHash(input.getChallengeResponse(), salt);
+            conn = getConnection();
+            if (conn == null) {
+                throw new ModelException("Cannot connect to UCenter for password update");
+            }
+            try (var stmt = conn.prepareStatement(
+                    "UPDATE `" + config.getTable("members") + "` SET `password`=?, `salt`=? WHERE `uid`=?")) {
+                stmt.setString(1, hash);
+                stmt.setString(2, salt);
+                stmt.setInt(3, userId);
+                if (stmt.executeUpdate() != 1) {
+                    throw new ModelException("UCenter password update did not affect exactly one user");
                 }
-            } catch (Exception e) {
-                logger.error("Failed to update user password at UCenter", e);
-            } finally {
-                if (conn != null) {
-                    connectionManager.releaseConnection(conn);
-                }
+            }
+            removeLocalPasswords(user);
+            return true;
+        } catch (Exception e) {
+            session.getTransactionManager().setRollbackOnly();
+            if (e instanceof ModelException modelException) {
+                throw modelException;
+            }
+            throw new ModelException("Failed to update UCenter password", e);
+        } finally {
+            if (conn != null) {
+                connectionManager.releaseConnection(conn);
             }
         }
-        // 返回 false 让本地存储的 PasswordCredentialProvider 继续执行，实现 UCenter+本地双写
-        return false;
     }
 
     @Override

@@ -10,6 +10,10 @@ import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
@@ -26,7 +30,8 @@ import java.util.concurrent.TimeUnit;
  */
 public class DbConnectionManager {
     private static final Logger logger = Logger.getLogger(DbConnectionManager.class);
-    private static final ConcurrentHashMap<String, DbConnectionManager> POOLS = new ConcurrentHashMap<>();
+    private static final Map<String, DbConnectionManager> POOLS = new HashMap<>();
+    private static final Object POOLS_LOCK = new Object();
 
     // 获取连接许可的最长等待时间（秒）
     private static final long ACQUIRE_TIMEOUT_SECONDS = 10;
@@ -34,6 +39,9 @@ public class DbConnectionManager {
     private final LinkedBlockingQueue<Connection> availableConnections;
     // 限制并发签出的连接总数（含新建连接），与空闲队列容量共同构成池上限
     private final Semaphore permits;
+    // 只保护关闭状态与连接交接，不在锁内执行可能阻塞的 JDBC 操作
+    private final Object lifecycleLock = new Object();
+    private volatile boolean closed;
     private final String jdbcUrl;
     private final String username;
     private final String password;
@@ -65,8 +73,15 @@ public class DbConnectionManager {
      */
     public static DbConnectionManager getInstance(UCenterConfig config) {
         String key = buildKey(config);
-        return POOLS.computeIfAbsent(key, k -> new DbConnectionManager(
-                config.getJdbcUrl(), config.getDbUser(), config.getDbPass(), 10));
+        synchronized (POOLS_LOCK) {
+            DbConnectionManager pool = POOLS.get(key);
+            if (pool == null || pool.closed) {
+                pool = new DbConnectionManager(
+                        config.getJdbcUrl(), config.getDbUser(), config.getDbPass(), 10);
+                POOLS.put(key, pool);
+            }
+            return pool;
+        }
     }
 
     /**
@@ -116,6 +131,9 @@ public class DbConnectionManager {
      * @return 数据库连接，如果获取失败返回null
      */
     public Connection getConnection() {
+        if (closed) {
+            return null;
+        }
         boolean acquired;
         try {
             acquired = permits.tryAcquire(ACQUIRE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
@@ -129,10 +147,16 @@ public class DbConnectionManager {
             return null;
         }
 
-        // 已获得许可：只有成功交出连接才保留许可，其余返回null的路径必须释放许可
+        // 已获得许可：只有成功交出连接才保留许可，其余路径关闭暂存连接并释放许可
         boolean handedOut = false;
+        Connection connection = null;
         try {
-            Connection connection = availableConnections.poll();
+            synchronized (lifecycleLock) {
+                if (closed) {
+                    return null;
+                }
+                connection = availableConnections.poll();
+            }
 
             // 校验从池中取出的连接是否仍然可用（能检测到被MySQL wait_timeout服务端关闭的失效连接），
             // 不可用则关闭并丢弃，避免拿到已失效的连接
@@ -142,6 +166,9 @@ public class DbConnectionManager {
             }
 
             if (connection == null) {
+                if (closed) {
+                    return null;
+                }
                 try {
                     connection = createNewConnection();
                 } catch (Exception e) {
@@ -150,11 +177,21 @@ public class DbConnectionManager {
                 }
             }
 
-            handedOut = true;
-            return connection;
+            synchronized (lifecycleLock) {
+                // 与 shutdown 的关闭标记互斥，校验或建连期间关闭的池不能再交出连接
+                if (closed) {
+                    return null;
+                }
+                handedOut = true;
+                return connection;
+            }
         } finally {
             if (!handedOut) {
-                permits.release();
+                try {
+                    closeQuietly(connection);
+                } finally {
+                    permits.release();
+                }
             }
         }
     }
@@ -187,13 +224,20 @@ public class DbConnectionManager {
             return;
         }
         try {
+            if (closed) {
+                closeQuietly(connection);
+                return;
+            }
             if (connection.isClosed()) {
                 return;
             }
-            // 队列容量即为maxPoolSize，offer失败说明池已满，直接关闭连接避免泄漏
-            if (!availableConnections.offer(connection)) {
-                connection.close();
+            synchronized (lifecycleLock) {
+                // 检查关闭状态与入队必须原子化，避免 shutdown 清空后又有连接入队
+                if (!closed && availableConnections.offer(connection)) {
+                    return;
+                }
             }
+            closeQuietly(connection);
         } catch (SQLException e) {
             logger.error("Error releasing connection to pool", e);
             closeQuietly(connection);
@@ -236,17 +280,24 @@ public class DbConnectionManager {
     /**
      * 关闭所有连接池中的连接
      * <p>
-     * 只关闭当前空闲队列里的连接；在 shutdown 之前已被取走的连接仍会经
-     * {@link #releaseConnection(Connection)} 走关闭/回收路径，这里不做额外处理。
+     * 关闭状态不可逆；已借出的连接继续由调用方使用，归还时关闭而不再入队。
+     * 正在校验或创建的连接也必须在交出前重新检查关闭状态。
      */
     public void shutdown() {
+        markClosed();
+        closeIdleConnections();
+    }
+
+    private void markClosed() {
+        synchronized (lifecycleLock) {
+            closed = true;
+        }
+    }
+
+    private void closeIdleConnections() {
         Connection conn;
         while ((conn = availableConnections.poll()) != null) {
-            try {
-                conn.close();
-            } catch (SQLException e) {
-                logger.error("Error closing connection during shutdown", e);
-            }
+            closeQuietly(conn);
         }
     }
 
@@ -256,9 +307,15 @@ public class DbConnectionManager {
      * @param config UCenterConfig配置对象
      */
     public static void shutdownInstance(UCenterConfig config) {
-        DbConnectionManager pool = POOLS.remove(buildKey(config));
+        DbConnectionManager pool;
+        synchronized (POOLS_LOCK) {
+            pool = POOLS.remove(buildKey(config));
+            if (pool != null) {
+                pool.markClosed();
+            }
+        }
         if (pool != null) {
-            pool.shutdown();
+            pool.closeIdleConnections();
         }
     }
 
@@ -266,10 +323,18 @@ public class DbConnectionManager {
      * 关闭并清空所有连接池实例
      */
     public static void shutdownAll() {
-        for (DbConnectionManager pool : POOLS.values()) {
-            pool.shutdown();
+        List<DbConnectionManager> pools;
+        synchronized (POOLS_LOCK) {
+            pools = new ArrayList<>(POOLS.values());
+            for (DbConnectionManager pool : pools) {
+                pool.markClosed();
+            }
+            POOLS.clear();
         }
-        POOLS.clear();
+        // 先原子移除旧池，再在锁外关闭 JDBC 连接，避免阻塞新池创建或误删新池
+        for (DbConnectionManager pool : pools) {
+            pool.closeIdleConnections();
+        }
     }
 
     /**

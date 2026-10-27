@@ -6,15 +6,15 @@
 
     <groupId>cn.isekai</groupId>
     <artifactId>keycloak-federation-ucenter</artifactId>
-    <version>1.7.1</version>
+    <version>1.8.0</version>
 
     <properties>
-        <maven.compiler.release>17</maven.compiler.release>
+        <maven.compiler.release>21</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 
-        <version.keycloak>26.5.2</version.keycloak>
-        <jboss.logging.version>3.6.1.Final</jboss.logging.version>
-        <version.junit>5.11.4</version.junit>
+        <version.keycloak>26.8.1</version.keycloak>
+        <jboss.logging.version>3.6.3.Final</jboss.logging.version>
+        <version.junit>6.1.3</version.junit>
     </properties>
 
     <dependencies>
