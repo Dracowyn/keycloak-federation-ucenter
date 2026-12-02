@@ -1,52 +1,67 @@
 package cn.isekai.keycloak.federation.ucenter;
 
-import org.jboss.logging.Logger;
 import org.keycloak.common.util.MultivaluedHashMap;
 import org.keycloak.component.ComponentModel;
 import org.keycloak.representations.idm.ComponentRepresentation;
 
 public class UCenterConfig {
-    private static final Logger logger = Logger.getLogger(UCenterFederationProvider.class);
-    protected MultivaluedHashMap<String, String> config;
+    // 配置键名，Factory 的管理台字段与这里必须引用同一份常量
+    public static final String KEY_JDBC_URL = "jdbc-url";
+    public static final String KEY_DB_USER = "db-user";
+    public static final String KEY_DB_PASS = "db-pass";
+    public static final String KEY_TABLE_PREFIX = "table-prefix";
+    public static final String KEY_FULL_SYNC = "full-sync";
+    public static final String KEY_UCENTER_170 = "ucenter-170";
+    public static final String KEY_PHONE_NUMBER_ENABLED = "phone-number-enabled";
+    public static final String KEY_PHONE_NUMBER_TRUSTED = "phone-number-trusted";
+    public static final String KEY_PHONE_NUMBER_VERIFIED = "phone-number-verified";
+    public static final String KEY_EMAIL_VERIFIED = "email-verified";
 
-    public String jdbcUrl;
-    public String dbUser;
-    public String dbPass;
-    public String tablePrefix;
-    public boolean fullSync;
-    public boolean ucenter170;
-    public boolean phoneNumberEnabled;
-    public boolean phoneNumberVerified;
-    public boolean emailVerified;
-    
-    private Boolean autoDetectedVersion = null;
+    private final String jdbcUrl;
+    private final String dbUser;
+    private final String dbPass;
+    private final String tablePrefix;
+    private final boolean fullSync;
+    private final boolean ucenter170;
+    private final boolean phoneNumberEnabled;
+    private final boolean phoneNumberVerified;
+    private final boolean phoneNumberTrusted;
+    private final boolean emailVerified;
 
     public UCenterConfig(ComponentModel componentModel) {
-        this.config = componentModel.getConfig();
-        this.initialize();
+        this(componentModel.getConfig());
     }
 
     public UCenterConfig(ComponentRepresentation componentRepresentation) {
-        this.config = componentRepresentation.getConfig();
-        this.initialize();
+        this(componentRepresentation.getConfig());
     }
 
-    protected MultivaluedHashMap<String, String> getConfig() {
-        return config;
-    }
-
-    protected void initialize() {
-        this.jdbcUrl = config.getFirst("jdbc-url");
-        this.dbUser = config.getFirst("db-user");
-        this.dbPass = config.getFirst("db-pass");
-        this.tablePrefix = config.getFirst("table-prefix");
-        this.fullSync = Boolean.parseBoolean(config.getFirst("full-sync"));
-        this.ucenter170 = Boolean.parseBoolean(config.getFirst("ucenter-170"));
-        this.phoneNumberEnabled = Boolean.parseBoolean(config.getFirst("phone-number-enabled"));
-        this.phoneNumberVerified = Boolean.parseBoolean(config.getFirst("phone-number-verified"));
+    private UCenterConfig(MultivaluedHashMap<String, String> config) {
+        this.jdbcUrl = config.getFirst(KEY_JDBC_URL);
+        this.dbUser = config.getFirst(KEY_DB_USER);
+        this.dbPass = config.getFirst(KEY_DB_PASS);
+        this.tablePrefix = config.getFirst(KEY_TABLE_PREFIX);
+        this.fullSync = booleanValue(config, KEY_FULL_SYNC, false);
+        this.ucenter170 = booleanValue(config, KEY_UCENTER_170, false);
+        this.phoneNumberEnabled = booleanValue(config, KEY_PHONE_NUMBER_ENABLED, false);
+        this.phoneNumberVerified = booleanValue(config, KEY_PHONE_NUMBER_VERIFIED, false);
+        // 默认关闭：配置中没有该键视为未开启，既有部署升级后行为不变（与管理台默认值一致）
+        this.phoneNumberTrusted = booleanValue(config, KEY_PHONE_NUMBER_TRUSTED, false);
         // 既有部署的组件配置中没有该键，未配置时默认 true 以保持历史行为
-        String emailVerifiedRaw = config.getFirst("email-verified");
-        this.emailVerified = emailVerifiedRaw == null || Boolean.parseBoolean(emailVerifiedRaw);
+        this.emailVerified = booleanValue(config, KEY_EMAIL_VERIFIED, true);
+    }
+
+    /**
+     * 读取布尔配置：缺省值与 {@link Boolean#parseBoolean(String)} 的解析规则一致。
+     *
+     * @param config       组件配置
+     * @param key          配置键
+     * @param defaultValue 配置缺失时的值
+     * @return 解析后的布尔值
+     */
+    private static boolean booleanValue(MultivaluedHashMap<String, String> config, String key, boolean defaultValue) {
+        String raw = config.getFirst(key);
+        return raw == null ? defaultValue : Boolean.parseBoolean(raw);
     }
 
     /**
@@ -95,56 +110,43 @@ public class UCenterConfig {
     }
 
     /**
-     * 获取UCenter版本是否为1.7.0或以上（自动检测版本）
-     * 优先使用自动检测结果，回退到手动配置
-     * 
+     * 获取 UCenter 版本：手动配置为 1.7.0+ 时直接采用，否则自动探测。
+     * 探测失败返回 {@link DbConnectionManager.UCenterVersion#UNKNOWN}，调用方不能把它当成旧版本；
+     * 确定的结果由 {@link DbConnectionManager} 按表前缀缓存，失败不缓存，下次调用重试。
+     *
      * @param connectionManager 数据库连接管理器（用于自动检测）
-     * @return 是否为1.7.0或以上
+     * @return 三态版本
      */
-    public boolean getUcenter170(DbConnectionManager connectionManager) {
-        // 如果已经检测过，直接返回缓存结果
-        if (autoDetectedVersion != null) {
-            return autoDetectedVersion;
-        }
-        
-        // 如果手动配置为 true，优先使用手动配置
+    public DbConnectionManager.UCenterVersion getUcenterVersion(DbConnectionManager connectionManager) {
         if (ucenter170) {
-            autoDetectedVersion = true;
-            return true;
+            return DbConnectionManager.UCenterVersion.UCENTER_170;
         }
-        
-        // 否则执行自动检测
-        autoDetectedVersion = connectionManager.detectUCenter170(tablePrefix);
-        
-        if (autoDetectedVersion != ucenter170) {
-            logger.info("UCenter version auto-detected as " + 
-                (autoDetectedVersion ? "1.7.0+" : "< 1.7.0") + 
-                ", manual config was: " + ucenter170);
-        }
-        
-        return autoDetectedVersion;
+        // 探测到的版本由 DbConnectionManager 在首次确定时记一条 INFO，这里每个会话都会调用，不再重复输出
+        return connectionManager.probeUCenterVersion(tablePrefix);
     }
-    
+
     /**
-     * 获取UCenter版本是否为1.7.0或以上（手动配置）
-     * 
-     * @deprecated 使用 getUcenter170(DbConnectionManager) 代替，支持自动版本检测
-     * @return 是否为1.7.0或以上
+     * 只取已经确定的 UCenter 版本，不探测、不借连接：手动配置为 1.7.0+ 时直接采用，否则读 {@link DbConnectionManager} 的缓存。
+     *
+     * @param connectionManager 数据库连接管理器
+     * @return 已确定的版本；还没有确定的结果时为 {@link DbConnectionManager.UCenterVersion#UNKNOWN}
      */
-    @Deprecated
-    public boolean getUcenter170() {
-        return this.ucenter170;
+    public DbConnectionManager.UCenterVersion getCachedUcenterVersion(DbConnectionManager connectionManager) {
+        if (ucenter170) {
+            return DbConnectionManager.UCenterVersion.UCENTER_170;
+        }
+        return connectionManager.cachedUCenterVersion(tablePrefix);
     }
-    
+
     /**
      * 获取是否启用手机号同步
-     * 
+     *
      * @return 是否启用手机号同步
      */
     public boolean getPhoneNumberEnabled() {
         return this.phoneNumberEnabled;
     }
-    
+
     /**
      * 获取是否标记手机号已验证
      *
@@ -152,6 +154,15 @@ public class UCenterConfig {
      */
     public boolean getPhoneNumberVerified() {
         return this.phoneNumberVerified;
+    }
+
+    /**
+     * 获取是否信任 UCenter 手机号（视为已验证），默认关闭。仅在开启手机号同步且为 UCenter 1.7.0+ 时生效。
+     *
+     * @return 是否信任 UCenter 手机号
+     */
+    public boolean getPhoneNumberTrusted() {
+        return this.phoneNumberTrusted;
     }
 
     /**

@@ -2,28 +2,30 @@ package cn.isekai.keycloak.federation.ucenter;
 
 import org.jboss.logging.Logger;
 
-import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.util.HexFormat;
 
-public class UCenterUtils {
+public final class UCenterUtils {
     private static final Logger logger = Logger.getLogger(UCenterUtils.class);
+
+    // 盐值字符集与长度保持不变，SecureRandom 线程安全，全类共享一个实例
+    private static final char[] SALT_CHARS = "0123456789abcdef".toCharArray();
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    private UCenterUtils() {
+    }
 
     /**
      * 将字节数组转换为十六进制字符串
      *
      * @param input 输入的字节数组
-     * @return 转换后的十六进制字符串
+     * @return 转换后的十六进制字符串（小写，每字节两位）
      */
     public static String bin2hex(byte[] input) {
-        BigInteger bigInt = new BigInteger(1, input);
-        StringBuilder hashText = new StringBuilder(bigInt.toString(16));
-        while (hashText.length() < 32) {
-            hashText.insert(0, "0");
-        }
-        return hashText.toString();
+        return HexFormat.of().formatHex(input);
     }
 
     /**
@@ -38,8 +40,8 @@ public class UCenterUtils {
             md.update(input.getBytes(StandardCharsets.UTF_8));
             return bin2hex(md.digest());
         } catch (NoSuchAlgorithmException e) {
-            logger.error("MD5 algorithm not found", e);
-            return null;
+            // JDK 规范保证 MD5 一定存在，走到这里说明运行环境已损坏
+            throw new IllegalStateException("MD5 algorithm not available", e);
         }
     }
 
@@ -68,9 +70,6 @@ public class UCenterUtils {
             return false;
         }
         String computed = makeHash(password, salt);
-        if (computed == null) {
-            return false;
-        }
         // 使用常数时间比较，避免基于比较耗时的旁路攻击，与 bcrypt 路径保持一致
         return MessageDigest.isEqual(
                 hash.getBytes(StandardCharsets.UTF_8),
@@ -83,13 +82,9 @@ public class UCenterUtils {
      * @return 生成的盐值
      */
     public static String makeSalt() {
-        String str = "0123456789abcdef";
-        int strLen = str.length();
-        SecureRandom random = new SecureRandom();
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder(6);
         for (int i = 0; i < 6; i++) {
-            int number = random.nextInt(strLen);
-            sb.append(str.charAt(number));
+            sb.append(SALT_CHARS[RANDOM.nextInt(SALT_CHARS.length)]);
         }
         return sb.toString();
     }

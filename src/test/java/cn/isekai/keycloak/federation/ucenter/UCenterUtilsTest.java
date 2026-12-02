@@ -91,6 +91,19 @@ class UCenterUtilsTest {
     }
 
     @Nested
+    @DisplayName("bin2hex：与既有 MD5 十六进制输出等价")
+    class Bin2Hex {
+
+        @Test
+        @DisplayName("16 字节摘要输出 32 位小写、保留前导 0")
+        void matchesMd5HexFormat() {
+            byte[] digest = {0x00, 0x00, 0x00, 0x01, 0x0f, (byte) 0xa0, (byte) 0xff, 0x10,
+                    0, 0, 0, 0, 0, 0, 0, 0};
+            assertEquals("000000010fa0ff100000000000000000", UCenterUtils.bin2hex(digest));
+        }
+    }
+
+    @Nested
     @DisplayName("makeSalt：6 位十六进制随机盐")
     class MakeSalt {
 

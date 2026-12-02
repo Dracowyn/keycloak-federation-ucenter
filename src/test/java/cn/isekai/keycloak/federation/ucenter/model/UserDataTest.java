@@ -1,5 +1,8 @@
 package cn.isekai.keycloak.federation.ucenter.model;
 
+import cn.isekai.keycloak.federation.ucenter.PhoneNumberSync;
+import cn.isekai.keycloak.federation.ucenter.PhoneNumberSync.PhoneOwnership;
+import cn.isekai.keycloak.federation.ucenter.UCenterConfig;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -12,13 +15,17 @@ import org.keycloak.models.ModelDuplicateException;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
 import org.keycloak.models.UserProvider;
+import org.keycloak.models.cache.UserCache;
 import org.keycloak.storage.DatastoreProvider;
 import org.keycloak.storage.datastore.DefaultDatastoreProvider;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -34,6 +41,13 @@ class UserDataTest {
     private static final String PROVIDER_ID = "ucenter-provider";
     private static final String UID = "42";
     private static final String USERNAME = "alice";
+    private static final String PHONE = "+1 2025550123";
+
+    /** 只用于身份相关用例的 UserData：号码归属查询一律按查询失败处理。 */
+    private static UserData identityOnly(KeycloakSession session, ComponentModel component) {
+        return new UserData(session, null, component,
+                new PhoneNumberSync(session, new UCenterConfig(component), component.getId(), phone -> PhoneOwnership.UNKNOWN));
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
@@ -45,7 +59,7 @@ class UserDataTest {
         ComponentModel component = component();
         component.getConfig().putSingle("email-verified", Boolean.toString(emailVerified));
 
-        UserData user = assertDoesNotThrow(() -> new UserData(session, null, component));
+        UserData user = assertDoesNotThrow(() -> identityOnly(session, component));
 
         assertTrue(user.isEnabled());
         assertEquals(emailVerified, user.isEmailVerified());
@@ -55,8 +69,8 @@ class UserDataTest {
     @Test
     @DisplayName("不同 uid 生成不同身份，变更 uid 会使缓存失效")
     void distinctIdsAndUidChanges() {
-        UserData first = new UserData(null, null, component());
-        UserData second = new UserData(null, null, component());
+        UserData first = identityOnly(null, component());
+        UserData second = identityOnly(null, component());
         first.setUserId("42");
         second.setUserId("43");
 
@@ -73,7 +87,7 @@ class UserDataTest {
     @ValueSource(strings = {" ", "\t"})
     @DisplayName("未设置或清空 uid 时拒绝产生联邦身份，随后可重新设置")
     void unsetUidNeverProducesAnId(String unsetUid) {
-        UserData user = new UserData(null, null, component());
+        UserData user = identityOnly(null, component());
         user.setUserId(UID);
         assertEquals("f:" + PROVIDER_ID + ":42", user.getId());
 
@@ -167,19 +181,25 @@ class UserDataTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    @DisplayName("查询迁移的手机号始终未验证，不受配置影响")
-    void migrationNeverVerifiesPhone(boolean configuredVerified) {
+    @DisplayName("未信任 UCenter 手机号时（默认未配置），查询迁移的号码始终未验证，不受「标记手机号已验证」影响")
+    void untrustedMigrationNeverVerifiesPhone(boolean configuredVerified) {
         ComponentModel component = component();
+        component.getConfig().putSingle("phone-number-enabled", "true");
+        // 不配置 phone-number-trusted：覆盖升级后缺键即未开启的默认路径
         component.getConfig().putSingle("phone-number-verified", Boolean.toString(configuredVerified));
         Fixture fixture = new Fixture(component);
-        fixture.user.setPhoneNumber("+8613800138000");
+        fixture.user.setPhoneNumber(PHONE);
 
         assertSame(fixture.created.model, fixture.user.getLocalUser(fixture.realm));
         assertEquals(1, fixture.addCalls);
         assertEquals(PROVIDER_ID, fixture.created.federationLink);
         assertEquals(UID, fixture.created.attributes.get("ucenter-uid"));
-        assertEquals("+8613800138000", fixture.created.attributes.get("phoneNumber"));
-        assertEquals("false", fixture.created.attributes.get("phoneNumberVerified"));
+        assertEquals(PHONE, fixture.created.attributes.get("phoneNumber"));
+        assertEquals(PHONE, fixture.created.attributes.get("ucenter-phone"));
+        assertNull(fixture.created.attributes.get("phoneNumberVerified"));
+        // 这一版本建的号：之后出现的已验证号码不按升级前的数据复核
+        assertEquals("true", fixture.created.attributes.get(PhoneNumberSync.PHONE_CHECKED_ATTR));
+        assertEquals(0, fixture.phoneSearches);
         assertEquals(USERNAME, fixture.created.properties.get("Username"));
         assertEquals("alice@example.com", fixture.created.properties.get("Email"));
         assertEquals(1234L, fixture.created.properties.get("CreatedTimestamp"));
@@ -190,7 +210,7 @@ class UserDataTest {
 
     @ParameterizedTest
     @NullAndEmptySource
-    @DisplayName("没有手机号的查询迁移也明确保持未验证")
+    @DisplayName("没有手机号的查询迁移不写号码，也不写 phoneNumberVerified（缺失即未验证）")
     void migrationWithoutPhoneIsUnverified(String phone) {
         Fixture fixture = new Fixture();
         fixture.user.setPhoneNumber(phone);
@@ -198,8 +218,76 @@ class UserDataTest {
         fixture.user.getLocalUser(fixture.realm);
 
         assertFalse(fixture.created.attributes.containsKey("phoneNumber"));
-        assertEquals("false", fixture.created.attributes.get("phoneNumberVerified"));
+        assertFalse(fixture.created.attributes.containsKey("ucenter-phone"));
+        assertFalse(fixture.created.attributes.containsKey("phoneNumberVerified"));
         assertFalse(fixture.created.verifiedPhoneWritten);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName("信任 UCenter 手机号时新建用户的号码标记为已验证，同号已被其他本地账户验证时不标记且不动对方")
+    void trustedMigrationVerifiesPhoneUnlessVerifiedElsewhere(boolean verifiedElsewhere) {
+        ComponentModel component = component();
+        component.getConfig().putSingle("phone-number-enabled", "true");
+        component.getConfig().putSingle("phone-number-trusted", "true");
+        Fixture fixture = new Fixture(component);
+        fixture.user.setPhoneNumber(PHONE);
+        LocalUser owner = new LocalUser(null, null);
+        owner.id = "other-user";
+        owner.attributes.put("phoneNumber", PHONE);
+        owner.attributes.put("phoneNumberVerified", Boolean.toString(verifiedElsewhere));
+        fixture.phoneOwners.add(owner);
+
+        assertSame(fixture.created.model, fixture.user.getLocalUser(fixture.realm));
+
+        assertEquals(PHONE, fixture.created.attributes.get("phoneNumber"));
+        assertEquals(PHONE, fixture.created.attributes.get("ucenter-phone"));
+        assertEquals(verifiedElsewhere ? null : "true", fixture.created.attributes.get("phoneNumberVerified"));
+        assertEquals(!verifiedElsewhere, fixture.created.verifiedPhoneWritten);
+        assertEquals(1, fixture.phoneSearches);
+        assertEquals(1, fixture.cacheEvictions);
+        assertEquals(0, owner.writes);
+        assertEquals(Boolean.toString(verifiedElsewhere), owner.attributes.get("phoneNumberVerified"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "43"})
+    @DisplayName("按用户名即时迁移时，号码在 UCenter 不只属于本人（多人共用、查询失败或属于他人）就不标记已验证")
+    void trustedMigrationDoesNotVerifyPhoneNotHeldByThisUidAlone(String ucenterOwner) {
+        ComponentModel component = component();
+        component.getConfig().putSingle("phone-number-enabled", "true");
+        component.getConfig().putSingle("phone-number-trusted", "true");
+        Fixture fixture = new Fixture(component);
+        fixture.ucenterOwner = ucenterOwner.isEmpty() ? PhoneOwnership.UNKNOWN : PhoneOwnership.of(ucenterOwner);
+        fixture.user.setPhoneNumber(PHONE);
+
+        assertSame(fixture.created.model, fixture.user.getLocalUser(fixture.realm));
+
+        assertEquals(PHONE, fixture.created.attributes.get("phoneNumber"));
+        assertEquals(PHONE, fixture.created.attributes.get("ucenter-phone"));
+        assertNull(fixture.created.attributes.get("phoneNumberVerified"));
+        assertFalse(fixture.created.verifiedPhoneWritten);
+        assertEquals(1, fixture.ownerLookups);
+    }
+
+    @Test
+    @DisplayName("realm 不允许重复邮箱且邮箱已被其他本地账户占用时不迁移、不抛异常；允许重复邮箱时照常创建")
+    void emailUsedByAnotherLocalUserIsNotMigrated() {
+        Fixture fixture = new Fixture();
+        fixture.emailOwner = new LocalUser(null, null);
+
+        assertNull(fixture.user.getLocalUser(fixture.realm));
+        assertEquals(1, fixture.emailLookups);
+        assertEquals(0, fixture.addCalls);
+        assertEquals(0, fixture.emailOwner.writes);
+
+        Fixture allowed = new Fixture();
+        allowed.emailOwner = new LocalUser(null, null);
+        allowed.duplicateEmailsAllowed = true;
+
+        assertSame(allowed.created.model, allowed.user.getLocalUser(allowed.realm));
+        assertEquals(0, allowed.emailLookups);
+        assertEquals(1, allowed.addCalls);
     }
 
     @Test
@@ -225,15 +313,29 @@ class UserDataTest {
     }
 
     private static final class Fixture {
+        boolean duplicateEmailsAllowed;
         final RealmModel realm = proxy(RealmModel.class, (object, method, args) -> {
+            if (method.getName().equals("isDuplicateEmailsAllowed")) {
+                return duplicateEmailsAllowed;
+            }
             throw new AssertionError("不应调用 Realm: " + method.getName());
         });
         final LocalUser created = new LocalUser(null, null);
+        // 本地库中按号码能查到的其他账户
+        final List<LocalUser> phoneOwners = new ArrayList<>();
         final UserData user;
         LocalUser existing;
+        // 按邮箱能查到的本地账户
+        LocalUser emailOwner;
         ModelDuplicateException duplicate;
         int lookupCalls;
         int addCalls;
+        int phoneSearches;
+        int emailLookups;
+        int cacheEvictions;
+        // UCenter 中按号码精确查询的归属结果；默认唯一持有人就是本人
+        PhoneOwnership ucenterOwner = PhoneOwnership.of(UID);
+        int ownerLookups;
 
         Fixture() {
             this(component());
@@ -242,6 +344,23 @@ class UserDataTest {
         Fixture(ComponentModel component) {
             UserProvider localStorage = proxy(UserProvider.class, (object, method, args) -> {
                 assertSame(realm, args[0]);
+                if (method.getName().equals("searchForUserByUserAttributeStream")) {
+                    // 与真实本地库一致：结果包含刚创建的用户自身
+                    assertEquals("phoneNumber", args[1]);
+                    phoneSearches++;
+                    return Stream.concat(Stream.of(created), phoneOwners.stream())
+                            .filter(local -> args[2].equals(local.attributes.get("phoneNumber")))
+                            .map(local -> local.model);
+                }
+                if (method.getName().equals("getUserById")) {
+                    // 同步规则按 ID 取本地库里的真实用户
+                    return created.id.equals(args[1]) ? created.model : null;
+                }
+                if (method.getName().equals("getUserByEmail")) {
+                    assertEquals("alice@example.com", args[1]);
+                    emailLookups++;
+                    return emailOwner == null ? null : emailOwner.model;
+                }
                 assertEquals(USERNAME, args[1]);
                 switch (method.getName()) {
                     case "getUserByUsername":
@@ -266,14 +385,28 @@ class UserDataTest {
                     return localStorage;
                 }
             };
+            UserCache userCache = proxy(UserCache.class, (object, method, args) -> {
+                assertEquals("evict", method.getName());
+                assertSame(created.model, args[1]);
+                cacheEvictions++;
+                return null;
+            });
             KeycloakSession session = proxy(KeycloakSession.class, (object, method, args) -> {
                 if (method.getName().equals("getProvider") && args.length == 1
                         && args[0] == DatastoreProvider.class) {
                     return datastore;
                 }
+                if (method.getName().equals("getProvider") && args.length == 1 && args[0] == UserCache.class) {
+                    return userCache;
+                }
                 throw new AssertionError("意外的会话调用: " + method.getName());
             });
-            user = new UserData(session, realm, component);
+            PhoneNumberSync phoneNumberSync = new PhoneNumberSync(session, new UCenterConfig(component),
+                    PROVIDER_ID, phone -> {
+                        ownerLookups++;
+                        return ucenterOwner;
+                    });
+            user = new UserData(session, realm, component, phoneNumberSync);
             user.setUserId(UID);
             user.setUsername(USERNAME);
             user.setEmail("alice@example.com");
@@ -285,6 +418,7 @@ class UserDataTest {
         final UserModel model;
         final Map<String, String> attributes = new HashMap<>();
         final Map<String, Object> properties = new HashMap<>();
+        String id = "local-user";
         String federationLink;
         ModelDuplicateException emailConflict;
         int writes;
@@ -295,10 +429,14 @@ class UserDataTest {
             attributes.put("ucenter-uid", uid);
             model = proxy(UserModel.class, (object, method, args) -> {
                 switch (method.getName()) {
+                    case "getId":
+                        return id;
                     case "getFederationLink":
                         return this.federationLink;
                     case "getFirstAttribute":
                         return attributes.get((String) args[0]);
+                    case "getAttributeStream":
+                        return Stream.ofNullable(attributes.get((String) args[0]));
                     case "setFederationLink":
                         writes++;
                         this.federationLink = (String) args[0];
@@ -309,6 +447,10 @@ class UserDataTest {
                         if ("phoneNumberVerified".equals(args[0]) && "true".equals(args[1])) {
                             verifiedPhoneWritten = true;
                         }
+                        return null;
+                    case "removeAttribute":
+                        writes++;
+                        attributes.remove((String) args[0]);
                         return null;
                     case "setEmail":
                         if (emailConflict != null) {
