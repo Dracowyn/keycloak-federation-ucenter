@@ -46,10 +46,11 @@ public class UCenterFederationProvider implements UserStorageProvider,
     private static final ThrottledLog PHONE_OWNER_FAILURE_LOG = new ThrottledLog(logger, LOG_THROTTLE_WINDOW);
     // 导入用户校验每次按号码搜索都可能触发
     private static final ThrottledLog VALIDATION_FAILURE_LOG = new ThrottledLog(logger, LOG_THROTTLE_WINDOW);
-    // 以下 WARN 匿名请求即可反复触发（按号码 / 邮箱查找、即时迁移），同样限频
+    // 以下 WARN 匿名请求即可反复触发（按号码 / 邮箱查找、即时迁移、按 uid 找回），同样限频
     private static final ThrottledLog PHONE_SHARED_LOG = new ThrottledLog(logger, LOG_THROTTLE_WINDOW);
     private static final ThrottledLog EMAIL_SHARED_LOG = new ThrottledLog(logger, LOG_THROTTLE_WINDOW);
     private static final ThrottledLog EMAIL_TAKEN_LOG = new ThrottledLog(logger, LOG_THROTTLE_WINDOW);
+    private static final ThrottledLog UID_SHARED_LOCALLY_LOG = new ThrottledLog(logger, LOG_THROTTLE_WINDOW);
 
     // 复核时 ucenter-uid 已损坏的撤销原因：不输出属性原值。插件永远核实不了这样的归属，按「行已不存在」撤销
     static final String REVOKE_REASON_INVALID_UID = "ucenter-uid is not a valid UCenter uid";
@@ -193,6 +194,17 @@ public class UCenterFederationProvider implements UserStorageProvider,
     public static void logEmailTakenLocally(String uid) {
         EMAIL_TAKEN_LOG.log(Logger.Level.WARN,
                 "UCenter user uid " + uid + " not migrated: email is already used by another local user", null);
+    }
+
+    /**
+     * 按 ucenter-uid 找回本地账号时，本组件有多个本地账号持有同一 uid，无法确定归属：不返回任何一个，也不即时迁移。
+     * 匿名请求可反复触发，走限频；与 {@link #logEmailTakenLocally} 同样经这里转一道。
+     *
+     * @param uid UCenter uid（来自 UCenter 行，纯数字）
+     */
+    public static void logUidHeldByMultipleLocalUsers(String uid) {
+        UID_SHARED_LOCALLY_LOG.log(Logger.Level.WARN, "UCenter user uid " + uid
+                + " not resolved: multiple local users of this component hold this ucenter-uid", null);
     }
 
     public UserData getUser(LookupColumn column, String condition, RealmModel realm) {

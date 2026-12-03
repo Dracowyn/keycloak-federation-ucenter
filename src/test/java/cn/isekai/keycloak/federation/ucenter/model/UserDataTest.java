@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.keycloak.component.ComponentModel;
 import org.keycloak.models.KeycloakSession;
@@ -302,6 +303,116 @@ class UserDataTest {
         assertEquals(1, fixture.addCalls);
     }
 
+    @Test
+    @DisplayName("Discuz 改名后按新名找不到时按 uid 找回本组件的旧账号：不判断邮箱占用、不新建、不改资料")
+    void renamedUserIsRecoveredByUid() {
+        Fixture fixture = new Fixture();
+        LocalUser previous = account(PROVIDER_ID, UID, "previous-account");
+        fixture.uidHolders.add(previous);
+        // 邮箱正被旧账号占着：找回在邮箱判断之前，不会走到那里
+        fixture.emailOwner = previous;
+
+        assertSame(previous.model, fixture.user.getLocalUser(fixture.realm));
+        assertFalse(fixture.user.isLocalUserCreated());
+        assertEquals(1, fixture.uidSearches);
+        assertTrue(fixture.uidSearchClosed);
+        assertEquals(0, fixture.emailLookups);
+        assertEquals(0, fixture.addCalls);
+        assertEquals(0, previous.writes);
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = "other-provider")
+    @DisplayName("同 uid 的账号不归本组件时不找回，照旧判断邮箱占用并即时迁移")
+    void uidHolderOfAnotherComponentIsNotRecovered(String federationLink) {
+        Fixture fixture = new Fixture();
+        LocalUser foreign = account(federationLink, UID, "foreign-account");
+        fixture.uidHolders.add(foreign);
+
+        assertSame(fixture.created.model, fixture.user.getLocalUser(fixture.realm));
+        assertTrue(fixture.user.isLocalUserCreated());
+        assertEquals(1, fixture.emailLookups);
+        assertEquals(1, fixture.addCalls);
+        assertEquals(0, foreign.writes);
+    }
+
+    @Test
+    @DisplayName("先过滤归属再取前两个：排在两个其他组件账号后面的本组件账号照样找回")
+    void linkedAccountAfterForeignHoldersIsRecovered() {
+        Fixture fixture = new Fixture();
+        LocalUser firstForeign = account("other-provider", UID, "first-foreign-account");
+        LocalUser secondForeign = account("other-provider", UID, "second-foreign-account");
+        LocalUser previous = account(PROVIDER_ID, UID, "previous-account");
+        fixture.uidHolders.add(firstForeign);
+        fixture.uidHolders.add(secondForeign);
+        fixture.uidHolders.add(previous);
+
+        assertSame(previous.model, fixture.user.getLocalUser(fixture.realm));
+        assertFalse(fixture.user.isLocalUserCreated());
+        assertEquals(0, fixture.emailLookups);
+        assertEquals(0, fixture.addCalls);
+        assertEquals(0, firstForeign.writes + secondForeign.writes + previous.writes);
+    }
+
+    @Test
+    @DisplayName("本组件有两个账号持有同一 uid 时无法确定归属：返回 null，不判断邮箱、不即时迁移")
+    void uidHeldByTwoLinkedAccountsReturnsNothing() {
+        Fixture fixture = new Fixture();
+        LocalUser first = account(PROVIDER_ID, UID, "first-account");
+        LocalUser second = account(PROVIDER_ID, UID, "second-account");
+        fixture.uidHolders.add(first);
+        fixture.uidHolders.add(second);
+
+        assertNull(fixture.user.getLocalUser(fixture.realm));
+        assertFalse(fixture.user.isLocalUserCreated());
+        assertEquals(0, fixture.emailLookups);
+        assertEquals(0, fixture.addCalls);
+        assertEquals(0, first.writes + second.writes);
+    }
+
+    @Test
+    @DisplayName("经邮箱、号码或 id 查找进来（按用户名登录时 Keycloak 先命中本地同名账号，到不了这里），新名被不归本组件、本 uid 的本地账号占着：按 uid 找回本人的旧账号")
+    void nameTakenByForeignUserFallsBackToUid() {
+        Fixture fixture = new Fixture();
+        fixture.existing = new LocalUser(null, null);
+        LocalUser previous = account(PROVIDER_ID, UID, "previous-account");
+        fixture.uidHolders.add(previous);
+
+        assertSame(previous.model, fixture.user.getLocalUser(fixture.realm));
+        assertFalse(fixture.user.isLocalUserCreated());
+        assertEquals(1, fixture.uidSearches);
+        assertEquals(0, fixture.addCalls);
+        assertEquals(0, fixture.existing.writes);
+        assertEquals(0, previous.writes);
+    }
+
+    @Test
+    @DisplayName("ucenter-uid 只在数据库排序规则下等于 uid（尾随空格）时不算本人的账号")
+    void collationEqualUidIsNotRecovered() {
+        LocalUser padded = account(PROVIDER_ID, UID + " ", "padded-account");
+        // 新名找不到：不找回它，照旧即时迁移
+        Fixture fixture = new Fixture();
+        fixture.uidHolders.add(padded);
+        assertSame(fixture.created.model, fixture.user.getLocalUser(fixture.realm));
+        assertEquals(1, fixture.uidSearches);
+        assertEquals(1, fixture.addCalls);
+        // 新名被非关联账号占着：同样不找回它
+        Fixture taken = new Fixture();
+        taken.existing = new LocalUser(null, null);
+        taken.uidHolders.add(padded);
+        assertNull(taken.user.getLocalUser(taken.realm));
+        assertEquals(1, taken.uidSearches);
+        assertEquals(0, taken.addCalls);
+        assertEquals(0, padded.writes);
+    }
+
+    private static LocalUser account(String federationLink, String uid, String id) {
+        LocalUser account = new LocalUser(federationLink, uid);
+        account.id = id;
+        return account;
+    }
+
     private static ComponentModel component() {
         ComponentModel component = new ComponentModel();
         component.setId(PROVIDER_ID);
@@ -327,6 +438,10 @@ class UserDataTest {
         LocalUser existing;
         // 按邮箱能查到的本地账户
         LocalUser emailOwner;
+        // 本地库按 ucenter-uid 查到的账户
+        final List<LocalUser> uidHolders = new ArrayList<>();
+        int uidSearches;
+        boolean uidSearchClosed;
         ModelDuplicateException duplicate;
         int lookupCalls;
         int addCalls;
@@ -344,6 +459,12 @@ class UserDataTest {
         Fixture(ComponentModel component) {
             UserProvider localStorage = proxy(UserProvider.class, (object, method, args) -> {
                 assertSame(realm, args[0]);
+                if (method.getName().equals("searchForUserByUserAttributeStream") && "ucenter-uid".equals(args[1])) {
+                    // 按 uid 找回：原样返回数据库查到的账号（数据库按排序规则比较，可能带回值只在排序规则下相等的）
+                    assertEquals(UID, args[2]);
+                    uidSearches++;
+                    return uidHolders.stream().map(local -> local.model).onClose(() -> uidSearchClosed = true);
+                }
                 if (method.getName().equals("searchForUserByUserAttributeStream")) {
                     // 与真实本地库一致：结果包含刚创建的用户自身
                     assertEquals("phoneNumber", args[1]);

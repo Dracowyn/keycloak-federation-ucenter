@@ -11,7 +11,9 @@ import org.keycloak.component.ComponentModel;
 import org.keycloak.credential.CredentialInput;
 import org.keycloak.credential.CredentialModel;
 import org.keycloak.models.*;
+import org.keycloak.storage.DatastoreProvider;
 import org.keycloak.storage.ReadOnlyException;
+import org.keycloak.storage.datastore.DefaultDatastoreProvider;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -651,6 +653,45 @@ class UCenterFederationProviderTest {
         assertEquals(List.of(user), p.searchForUserByUserAttributeStream(realm, "phoneNumber", PHONE).toList());
         assertEquals(1, localLookups);
         assertEquals(PHONE, attributes.get("phoneNumber"));
+        assertEquals("true", attributes.get("phoneNumberVerified"));
+    }
+
+    @Test
+    void phoneLookupRecoversUserRenamedInDiscuzByUidAndSyncsThePhone() {
+        extraConfig.put("phone-number-enabled", "true");
+        extraConfig.put("phone-number-trusted", "true");
+        var p = provider(false);
+        // UCenter 行已是新名，本地账号仍是迁移时的旧名：按新名在本地找不到，按 ucenter-uid 找回
+        List<String> localCalls = new ArrayList<>();
+        UserProvider localStorage = proxy(UserProvider.class, (name, args) -> {
+            localCalls.add(name);
+            switch (name) {
+                case "getUserByUsername": return null;
+                case "searchForUserByUserAttributeStream":
+                    assertEquals(List.of("ucenter-uid", "101"), List.of(args[1], args[2]));
+                    return Stream.of(user);
+                default: throw new AssertionError(name);
+            }
+        });
+        KeycloakSession session = proxy(KeycloakSession.class, (name, args) -> {
+            if (name.equals("getProvider") && args[0] == DatastoreProvider.class) {
+                return new DefaultDatastoreProvider(null, null) {
+                    @Override public UserProvider userLocalStorage() { return localStorage; }
+                };
+            }
+            throw new AssertionError(name);
+        });
+        upstream = new UserData(session, realm, p.model, p.phoneNumberSync);
+        upstream.setUserId("101");
+        upstream.setUsername("renamed-in-discuz");
+        upstream.setPhoneNumber(PHONE);
+
+        assertEquals(List.of(user), p.searchForUserByUserAttributeStream(realm, "phoneNumber", PHONE).toList());
+        // 没有新建账号、没有判断邮箱占用；找回的账号照常按同步规则写入号码并标记已验证
+        assertEquals(List.of("getUserByUsername", "searchForUserByUserAttributeStream"), localCalls);
+        assertEquals(1, localLookups);
+        assertEquals(PHONE, attributes.get("phoneNumber"));
+        assertEquals(PHONE, attributes.get("ucenter-phone"));
         assertEquals("true", attributes.get("phoneNumberVerified"));
     }
 
